@@ -1,0 +1,11 @@
+{
+  "name": "claude-safecode-acp",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.112.0"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

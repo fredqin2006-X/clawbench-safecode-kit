@@ -1,0 +1,3 @@
+* text=auto
+*.patch -text
+*.cmd text eol=crlf

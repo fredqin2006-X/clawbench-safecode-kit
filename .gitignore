@@ -1,0 +1,9 @@
+.build/
+out/
+bin/
+data/
+acp/node_modules/
+acp/claude-data/
+*.log
+.env
+.env.*
