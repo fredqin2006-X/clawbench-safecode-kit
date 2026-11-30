@@ -42,7 +42,7 @@ function Read-LocalHealth {
 
 $health = Read-LocalHealth
 if (-not $health) {
-    # ClawBench v0.149.0 splits ACP commands on whitespace. Put the wrapper
+    # ClawBench splits ACP commands on whitespace. Put the wrapper
     # on this server's PATH so installation directories can contain spaces.
     $originalPath = $env:Path
     try {

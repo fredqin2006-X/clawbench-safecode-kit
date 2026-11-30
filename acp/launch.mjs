@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { registerHooks } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installGatewayCancellation } from './gateway-cancel.mjs';
+import { installGatewaySteering } from './gateway-steering.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const desktopPolicy = String.raw`HKCU\Software\Policies\Claude`;
@@ -67,26 +67,10 @@ const { SessionTitles } = await import('./node_modules/@agentclientprotocol/clau
 SessionTitles.prototype.onPromptQueued = function () {};
 SessionTitles.prototype.canRequest = function () { return false; };
 
-// Safe Code's gateway can keep the CloudCLI turn running after the HTTP
-// stream is aborted. Deliver the steer at the next SDK request boundary so
-// that both replies stay on the open ACP prompt and reach ClawBench.
-const priorityModule = new URL('./node_modules/@agentclientprotocol/claude-agent-acp/dist/steering-priority.js', import.meta.url);
-const steeringHook = registerHooks({
-  load(url, context, nextLoad) {
-    if (url === priorityModule.href) {
-      return {
-        format: 'module',
-        shortCircuit: true,
-        source: 'export const steeringPriority = (hasOpenRequests) => hasOpenRequests ? "later" : "next";',
-      };
-    }
-    return nextLoad(url, context);
-  },
+const { ClaudeAcpAgent } = await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/v1/acp-agent.js');
+installGatewaySteering(ClaudeAcpAgent.prototype, {
+  baseUrl: process.env.ANTHROPIC_BASE_URL,
+  token: process.env.ANTHROPIC_AUTH_TOKEN,
 });
-try {
-  const { ClaudeAcpAgent } = await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/v1/acp-agent.js');
-  installGatewayCancellation(ClaudeAcpAgent.prototype);
-  await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js');
-} finally {
-  steeringHook.deregister();
-}
+installGatewayCancellation(ClaudeAcpAgent.prototype);
+await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js');
