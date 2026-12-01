@@ -32,6 +32,8 @@ node C:/Tools/ClawBench-SafeCode-Kit/acp/launch.mjs
 
 此方式提供对话、停止生成和运行中追加指令。原生追加指令需要在 Safe Code 网关启用 CloudCLI 网页认证，并使用支持 ACP 追加指令的网关。本项目提供 [Safe Code 网关 revision 61 补丁](patches/safecode-gateway-revision-61-acp-steering.patch)。网关未确认插入时，ClawBench 保留消息在队列中。翻译由 ClawBench 前后端提供，已有安装需要包含本项目的翻译补丁。
 
+Safe Code 网关 revision 68 使用对应的[插话补丁](patches/safecode-gateway-revision-68-acp-steering.patch)。前台 Bash 等工具运行时，CloudCLI 在工具调用边界接收插话。前台回合已经结束但后台任务仍在运行时，网关接收一条待续接的插话，等后台任务及其输出结束后在同一 CloudCLI 会话处理。网关按版本更新后需要重新检查补丁是否仍在。可用 `python -B tests/test_gateway_steering.py /path/to/desktop_gateway.py` 运行模拟回归。
+
 ## 凭据与源码
 
 ACP 每次启动从本机 Claude 策略读取 Safe Code 回环中继地址和凭据。项目里没有 API Key、机器配置、会话记录或数据库。发布包不预装 Claude SDK，首次运行通过 npm 安装。
