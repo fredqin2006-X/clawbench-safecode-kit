@@ -36,7 +36,7 @@ node C:/Tools/ClawBench-SafeCode-Kit/acp/launch.mjs
 
 ACP 每次启动从本机 Claude 策略读取 Safe Code 回环中继地址和凭据。项目里没有 API Key、机器配置、会话记录或数据库。发布包不预装 Claude SDK，首次运行通过 npm 安装。
 
-本项目使用 ClawBench v0.150.0 的固定源码和 [可审阅补丁](patches/clawbench-v0.150.0.patch)。Windows x64 源码构建需要 Git、Node.js 24 LTS 和 Go 1.25 或更新版本。
+本项目使用 ClawBench v0.151.0 的固定源码和 [可审阅补丁](patches/clawbench-v0.151.0.patch)。Windows x64 源码构建需要 Git、Node.js 24 LTS 和 Go 1.25 或更新版本。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
