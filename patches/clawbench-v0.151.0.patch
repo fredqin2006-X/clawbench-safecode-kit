@@ -1,3 +1,10 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+index 0000000000000000000000000000000000000000..d207b1802b2045fcb33fd5566b1fc0afc6020177
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1 @@
++*.go text eol=lf
 diff --git a/docs/spec/README.md b/docs/spec/README.md
 index c376ed814a6a9082d1e7a4b500a64ee92d120cae..80bb5c7e3a74bd3b95feb930e9ae6d896a8eea7d 100644
 --- a/docs/spec/README.md
@@ -142,6 +149,58 @@ index 0b6d55ae46367e769bba6cbdfd05e1bfc4d64e1f..2305f39d7c10121e53953feff663e473
  	// lastNewSessionResp stores the NewSessionResponse from the most recent
  	// session/new so ExecuteStream can extract mode/config state. Cleared after reading.
  	lastNewSessionResp *acp.NewSessionResponse
+diff --git a/internal/ai/acp_process_windows.go b/internal/ai/acp_process_windows.go
+index efc90c04fb3f5dd9e3f37167d7608e2d79a8e0f6..53e356555d9df756ea53046494ef100a774a7f69 100644
+--- a/internal/ai/acp_process_windows.go
++++ b/internal/ai/acp_process_windows.go
+@@ -3,6 +3,7 @@
+ package ai
+ 
+ import (
++	"context"
+ 	"os"
+ 	"os/exec"
+ 	"strconv"
+@@ -23,7 +24,7 @@ func killProcessGroup(proc *os.Process) {
+ 	if proc.Pid > 0 {
+ 		// taskkill /T: kill the specified process and all child processes
+ 		// taskkill /F: force terminate
+-		_ = exec.Command("taskkill", "/PID", strconv.Itoa(proc.Pid), "/T", "/F").Run()
++		_ = exec.CommandContext(context.Background(), "taskkill", "/PID", strconv.Itoa(proc.Pid), "/T", "/F").Run()
+ 	}
+ 	_ = proc.Kill()
+ }
+diff --git a/internal/ai/acp_terminal_test.go b/internal/ai/acp_terminal_test.go
+index e6f1d460cd74ebb81fc96f438128a5b2284411d9..8f370085725b5c32bc0e252fb5fdd405bc715f4c 100644
+--- a/internal/ai/acp_terminal_test.go
++++ b/internal/ai/acp_terminal_test.go
+@@ -17,7 +17,7 @@ import (
+ func TestResolveTerminalCwd_RequestCwd(t *testing.T) {
+ 	client := NewClawBenchACPClient()
+ 	cwd := "/tmp/test-project"
+-	req := acp.CreateTerminalRequest{Command: "ls", Cwd: ptrStr(cwd)}
++	req := acp.CreateTerminalRequest{Command: "ls", Cwd: &cwd}
+ 	assert.Equal(t, cwd, client.resolveTerminalCwd(req))
+ }
+ 
+diff --git a/internal/ai/acp_test.go b/internal/ai/acp_test.go
+index 66b0b6b29f4ac62019c8bae7689fea1d406a5997..088b2b35c0f5b928f50fdf8ce34b41523dd83c54 100644
+--- a/internal/ai/acp_test.go
++++ b/internal/ai/acp_test.go
+@@ -2440,13 +2440,6 @@ func TestExtractModelListFromOpts_NoModelCategory(t *testing.T) {
+ 
+ // --- ACP test helpers ---
+ 
+-// ptrStr returns a pointer to s, for ACP SDK fields typed *string.
+-//
+-// Lives here (untagged) rather than beside any single test: it was previously
+-// declared in acp_terminal_test.go, which is `//go:build !windows`, so the
+-// cross-platform opencode_plan_bridge_test.go failed to compile on Windows.
+-func ptrStr(s string) *string { return &s }
+-
+ // drainACPEvents reads exactly count events from ch.
+ func drainACPEvents(ch chan StreamEvent, count int) []StreamEvent {
+ 	events := make([]StreamEvent, 0, count)
 diff --git a/internal/ai/backends/acp_wire.go b/internal/ai/backends/acp_wire.go
 index 51a027d6c13c96ea6a3188adc6c6ad05a712efbb..65dc1d592d32d332252aa49b85082060875eeb64 100644
 --- a/internal/ai/backends/acp_wire.go
@@ -169,6 +228,28 @@ index 51a027d6c13c96ea6a3188adc6c6ad05a712efbb..65dc1d592d32d332252aa49b85082060
  
  	// The in-process variant: the built-in agent's turn loop lives here, so its
  	// policy is reached directly instead of through an ACP connection.
+diff --git a/internal/ai/backends/codex/list_sessions_test.go b/internal/ai/backends/codex/list_sessions_test.go
+index a0cfed562999ad74751446b652501af15727bbc8..66ea6a45f3ffeca236eda5de93fa5cf9814fe34e 100644
+--- a/internal/ai/backends/codex/list_sessions_test.go
++++ b/internal/ai/backends/codex/list_sessions_test.go
+@@ -9,6 +9,8 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -309,7 +311,7 @@ func TestScanCodexSessionsSkipsEntryInfoErrors(t *testing.T) {
+ 	dir := filepath.Join(codexHome, "sessions", "2026", "08", "27")
+ 	require.NoError(t, os.MkdirAll(dir, 0o755))
+ 	broken := filepath.Join(dir, "rollout-2026-08-27T10-00-00-broken.jsonl")
+-	require.NoError(t, os.Symlink(filepath.Join(dir, "does-not-exist"), broken))
++	testfs.Symlink(t, filepath.Join(dir, "does-not-exist"), broken)
+ 
+ 	sessions, stats := scanCodexSessions(filepath.Join(codexHome, "sessions"), project, 100, 100)
+ 
 diff --git a/internal/ai/midturn.go b/internal/ai/midturn.go
 index c9f9e19bda08b64790813cfe8e9048a9ae2ccd05..c1c8665e810453538e7a291bd898252b63422b32 100644
 --- a/internal/ai/midturn.go
@@ -256,6 +337,31 @@ index 9f73d8f2d2facd5bbfd6ad71e113e709a729b43d..9d545976773ba06f2e681bb32f71cd94
 +		})
 +	}
 +}
+diff --git a/internal/ai/process_alive_windows.go b/internal/ai/process_alive_windows.go
+index 7685f97e30b26a27f650d6b70ca53c3e6f9274cf..9d4c31ff4d9a8a437fda99fce624c953c0836338 100644
+--- a/internal/ai/process_alive_windows.go
++++ b/internal/ai/process_alive_windows.go
+@@ -2,7 +2,10 @@
+ 
+ package ai
+ 
+-import "syscall"
++import (
++	"math"
++	"syscall"
++)
+ 
+ // stillActive is the value GetExitCodeProcess reports while a process is still
+ // running (the Win32 STILL_ACTIVE constant). syscall does not export it.
+@@ -24,7 +27,7 @@ const stillActive = 259
+ // from a running one here. That is inherent to the Win32 API, and such an exit
+ // code is not produced by the agent CLIs this guards.
+ func agentProcessAlive(pid int) bool {
+-	if pid <= 0 {
++	if pid <= 0 || int64(pid) > math.MaxUint32 {
+ 		return false
+ 	}
+ 	const processQueryLimitedInformation = 0x1000
 diff --git a/internal/api/openapi.yaml b/internal/api/openapi.yaml
 index 2a01b87a51de6a524606bd450e19d294d3be4d2b..1699b7f1a3bebe414930f776b2d4e24cb661e1c0 100644
 --- a/internal/api/openapi.yaml
@@ -410,6 +516,90 @@ index 2a01b87a51de6a524606bd450e19d294d3be4d2b..1699b7f1a3bebe414930f776b2d4e24c
          `skip_project_context` 为布尔值：`true` 表示**不再**把项目的
          `AGENTS.md` / `CLAUDE.md` 注入该智能体的系统提示词，`false` 恢复注入
          （默认）。**只对内置智能体（`backend=builtin`）有意义**：外部 CLI 自己会读
+diff --git a/internal/cli/upgrade_windows.go b/internal/cli/upgrade_windows.go
+index 198bc201d403deb065e4d74f7197382a1f67e90f..58a392a4b9487e6eb804eb9608c6c7403ffc7f93 100644
+--- a/internal/cli/upgrade_windows.go
++++ b/internal/cli/upgrade_windows.go
+@@ -4,18 +4,22 @@ package cli
+ 
+ import (
+ 	"fmt"
++	"math"
+ 	"os/exec"
+ 	"syscall"
+ )
+ 
+ func processAlive(pid int) bool {
++	if pid <= 0 || int64(pid) > math.MaxUint32 {
++		return false
++	}
+ 	// os.FindProcess always returns nil error on Windows, even for non-existent PIDs.
+ 	// Use OpenProcess to actually check if the process exists.
+ 	handle, err := syscall.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, uint32(pid))
+ 	if err != nil {
+ 		return false
+ 	}
+-	syscall.CloseHandle(handle)
++	_ = syscall.CloseHandle(handle)
+ 	return true
+ }
+ 
+diff --git a/internal/filex/filex_test.go b/internal/filex/filex_test.go
+index c5f1075bc53dd6c8ecb9c5cd891fcfd7d0044d6a..b8e5c9ee11ac02b6826a648e4267b2cdf50f3280 100644
+--- a/internal/filex/filex_test.go
++++ b/internal/filex/filex_test.go
+@@ -7,6 +7,8 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -70,14 +72,14 @@ func TestResolveLinkTarget(t *testing.T) {
+ 	assert.Empty(t, target)
+ 
+ 	link := filepath.Join(dir, "link.txt")
+-	require.NoError(t, os.Symlink(plain, link))
++	testfs.Symlink(t, plain, link)
+ 	target, isLink = ResolveLinkTarget(link, dir, false)
+ 	assert.True(t, isLink)
+ 	assert.Equal(t, "plain.txt", target, "project-internal targets are reported relative")
+ 
+ 	// A dangling link still reports "is a symlink", with the target path.
+ 	dangling := filepath.Join(dir, "dangling.txt")
+-	require.NoError(t, os.Symlink(filepath.Join(dir, "gone.txt"), dangling))
++	testfs.Symlink(t, filepath.Join(dir, "gone.txt"), dangling)
+ 	target, isLink = ResolveLinkTarget(dangling, dir, false)
+ 	assert.True(t, isLink)
+ 	assert.NotEmpty(t, target)
+diff --git a/internal/gitignore/gitignore_test.go b/internal/gitignore/gitignore_test.go
+index ae7367536794c3a81d0b0cc6ef8ec22767bd63ad..25ddf6279f6c13089cce0cd042976d4b429ae125 100644
+--- a/internal/gitignore/gitignore_test.go
++++ b/internal/gitignore/gitignore_test.go
+@@ -10,6 +10,8 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	gogitignore "github.com/go-git/go-git/v5/plumbing/format/gitignore"
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+@@ -490,9 +492,9 @@ func TestMatchesGit_Symlinks(t *testing.T) {
+ 		"ignored-dir/x.js": "x\n",
+ 		"realfile.txt":     "r\n",
+ 	})
+-	require.NoError(t, os.Symlink("realdir", filepath.Join(repo, "link-to-dir")))
+-	require.NoError(t, os.Symlink("ignored-dir", filepath.Join(repo, "link-to-ignored-dir")))
+-	require.NoError(t, os.Symlink("realfile.txt", filepath.Join(repo, "link.ignored")))
++	testfs.Symlink(t, "realdir", filepath.Join(repo, "link-to-dir"))
++	testfs.Symlink(t, "ignored-dir", filepath.Join(repo, "link-to-ignored-dir"))
++	testfs.Symlink(t, "realfile.txt", filepath.Join(repo, "link.ignored"))
+ 
+ 	paths := listTree(t, repo)
+ 	diffIgnored(t, repo, repo, paths)
 diff --git a/internal/handler/agent.go b/internal/handler/agent.go
 index e91d928bd46e9758760267b37f50b69aee7d5d7f..51dc542543d90b57d7aec4734e5a1fbcfc42dbf3 100644
 --- a/internal/handler/agent.go
@@ -494,7 +684,7 @@ index 73268818940154977f1882c9aa150ce5e2f65e87..f1ee618c4bebac93684a7b6c6c55489d
  	defer setupAgentTestEnv(t)()
  
 diff --git a/internal/handler/chat.go b/internal/handler/chat.go
-index 6e20be56d69a2edd8e84cfbdcd79fe0919c816e2..e17ea3ec5be6079fc0108517114c3329047be309 100644
+index 6e20be56d69a2edd8e84cfbdcd79fe0919c816e2..3648fb14361454eb2dda73e2c0c6dbed9a3478ef 100644
 --- a/internal/handler/chat.go
 +++ b/internal/handler/chat.go
 @@ -442,16 +442,12 @@ func AIChat(w http.ResponseWriter, r *http.Request) {
@@ -575,6 +765,17 @@ index 6e20be56d69a2edd8e84cfbdcd79fe0919c816e2..e17ea3ec5be6079fc0108517114c3329
  	var filePaths, dirPaths []string
  	if len(qMsg.FilePaths) > 0 {
  		basePath, _ := filepath.Abs(projectPath)
+@@ -1241,8 +1254,8 @@ func buildChatRequestFromQueue(qMsg model.QueuedMessage, msgID int64, sessionID,
+ 				filePaths = append(filePaths, fp)
+ 				continue
+ 			}
+-			info, err := os.Stat(absPath)
+-			if err != nil {
++			info, statErr := os.Stat(absPath)
++			if statErr != nil {
+ 				filePaths = append(filePaths, fp)
+ 				continue
+ 			}
 @@ -1285,7 +1298,7 @@ func buildChatRequestFromQueue(qMsg model.QueuedMessage, msgID int64, sessionID,
  	hasAttachments := len(qMsg.FilePaths) > 0 || len(qMsg.Files) > 0
  	var opts []service.ChatRequestOption
@@ -749,7 +950,7 @@ index 0e6ea3d28b14b6f3901a55e37535fd98f1d842fc..a7ecdeec532a03639b00ecd3513d79f8
  
 diff --git a/internal/handler/chat_translate.go b/internal/handler/chat_translate.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..8068ef21f422935e3b8bc0e8b00f3c79a65fbe50
+index 0000000000000000000000000000000000000000..ec5bf80f905f10c8ed922a280216cbd9ce334b80
 --- /dev/null
 +++ b/internal/handler/chat_translate.go
 @@ -0,0 +1,72 @@
@@ -791,7 +992,7 @@ index 0000000000000000000000000000000000000000..8068ef21f422935e3b8bc0e8b00f3c79
 +		err = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req)
 +	}
 +	if err != nil || req.MessageID <= 0 {
-+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid message id"})
++		writeJSON(w, http.StatusBadRequest, map[string]string{strReqError: "invalid message id"})
 +		return
 +	}
 +
@@ -802,7 +1003,7 @@ index 0000000000000000000000000000000000000000..8068ef21f422935e3b8bc0e8b00f3c79
 +	}
 +	if err != nil {
 +		slog.Warn("failed to load chat message for translation", "message_id", req.MessageID, "err", err)
-+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "message translation failed"})
++		writeJSON(w, http.StatusInternalServerError, map[string]string{strReqError: "message translation failed"})
 +		return
 +	}
 +	if projectPath != "" && msg.ProjectPath != projectPath {
@@ -810,24 +1011,24 @@ index 0000000000000000000000000000000000000000..8068ef21f422935e3b8bc0e8b00f3c79
 +		return
 +	}
 +	if msg.Role != "assistant" || msg.Streaming {
-+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "only non-streaming assistant messages can be translated"})
++		writeJSON(w, http.StatusBadRequest, map[string]string{strReqError: "only non-streaming assistant messages can be translated"})
 +		return
 +	}
 +	tr, err := service.TranslateMessageOnDemand(r.Context(), msg, req.Force)
 +	if errors.Is(err, service.ErrTranslationModelNotConfigured) {
-+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
++		writeJSON(w, http.StatusBadRequest, map[string]string{strReqError: err.Error()})
 +		return
 +	}
 +	if err != nil {
 +		slog.Warn("failed to translate chat message", "message_id", req.MessageID, "err", err)
-+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "message translation failed"})
++		writeJSON(w, http.StatusInternalServerError, map[string]string{strReqError: "message translation failed"})
 +		return
 +	}
 +	writeJSON(w, http.StatusOK, map[string]*model.MessageTranslation{"translation": tr})
 +}
 diff --git a/internal/handler/chat_translate_test.go b/internal/handler/chat_translate_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..eccb53e59c9da2d909cbcb80597166afab57717f
+index 0000000000000000000000000000000000000000..0d2a609c59d43e724b120671526334b3a37480e0
 --- /dev/null
 +++ b/internal/handler/chat_translate_test.go
 @@ -0,0 +1,136 @@
@@ -861,7 +1062,7 @@ index 0000000000000000000000000000000000000000..eccb53e59c9da2d909cbcb80597166af
 +	})
 +	model.ConfigInstance = model.Config{}
 +	readChat := func() configChat {
-+		w := callHandler(ServeConfig, httptest.NewRequest(http.MethodGet, "/api/config", nil))
++		w := callHandler(ServeConfig, httptest.NewRequest(http.MethodGet, "/api/config", http.NoBody))
 +		require.Equal(t, http.StatusOK, w.Code)
 +		var body struct{ Chat configChat }
 +		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
@@ -957,7 +1158,7 @@ index 0000000000000000000000000000000000000000..eccb53e59c9da2d909cbcb80597166af
 +	res = post("?id="+query+"&force=1", "")
 +	assert.Equal(t, http.StatusOK, res.Code, res.Body.String())
 +	assert.JSONEq(t, `{"translation":{"targetLang":"zh","scopes":["result"],"blocks":{"0":"所有测试均通过"},"summary":"所有测试均通过"}}`, res.Body.String())
-+	denied := callHandler(ServeChatMessageTranslate, withProjectCookie(httptest.NewRequest(http.MethodPost, "/api/chat/message/translate?id="+query, nil), env.WatchDir))
++	denied := callHandler(ServeChatMessageTranslate, withProjectCookie(httptest.NewRequest(http.MethodPost, "/api/chat/message/translate?id="+query, http.NoBody), env.WatchDir))
 +	assert.Equal(t, http.StatusForbidden, denied.Code)
 +}
 +
@@ -968,10 +1169,28 @@ index 0000000000000000000000000000000000000000..eccb53e59c9da2d909cbcb80597166af
 +	return b
 +}
 diff --git a/internal/handler/coverage_new_test.go b/internal/handler/coverage_new_test.go
-index ecb53c46104b991aeaf3ae09ee80b9b7d4f01314..d1ed7f685fd2c7a95b69a5aeeeb395e4f6b3bad1 100644
+index ecb53c46104b991aeaf3ae09ee80b9b7d4f01314..f9ecc380f17e6dfe9be0da68899bfa2f483ec65b 100644
 --- a/internal/handler/coverage_new_test.go
 +++ b/internal/handler/coverage_new_test.go
-@@ -1115,7 +1115,7 @@ func TestBuildChatRequestFromQueue_BasicFields(t *testing.T) {
+@@ -19,6 +19,8 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/ai"
+ 	"clawbench/internal/filex"
+ 	"clawbench/internal/model"
+@@ -1085,7 +1087,7 @@ func TestSafeRemoveAll_SymlinkEscaping(t *testing.T) {
+ 	escapeTarget := filepath.Join(os.TempDir(), "clawbench-symlink-escape")
+ 	require.NoError(t, os.MkdirAll(escapeTarget, 0o755))
+ 	defer func() { _ = os.RemoveAll(escapeTarget) }()
+-	require.NoError(t, os.Symlink(escapeTarget, filepath.Join(targetDir, "escape-link")))
++	testfs.Symlink(t, escapeTarget, filepath.Join(targetDir, "escape-link"))
+ 
+ 	err := safeRemoveAll(targetDir)
+ 	assert.NoError(t, err)
+@@ -1115,7 +1117,7 @@ func TestBuildChatRequestFromQueue_BasicFields(t *testing.T) {
  		CreatedAt: time.Now().Format(time.RFC3339),
  	}
  
@@ -980,7 +1199,7 @@ index ecb53c46104b991aeaf3ae09ee80b9b7d4f01314..d1ed7f685fd2c7a95b69a5aeeeb395e4
  	require.NoError(t, err)
  	assert.NotNil(t, req)
  	assert.Equal(t, "queued message", req.Prompt)
-@@ -1136,7 +1136,7 @@ func TestBuildChatRequestFromQueue_WithFiles(t *testing.T) {
+@@ -1136,7 +1138,7 @@ func TestBuildChatRequestFromQueue_WithFiles(t *testing.T) {
  		CreatedAt: time.Now().Format(time.RFC3339),
  	}
  
@@ -989,7 +1208,43 @@ index ecb53c46104b991aeaf3ae09ee80b9b7d4f01314..d1ed7f685fd2c7a95b69a5aeeeb395e4
  	require.NoError(t, err)
  	assert.NotNil(t, req)
  	// The prompt should contain the original text (may be prefixed with file annotations)
-@@ -1725,7 +1725,7 @@ func TestBuildChatRequestFromQueue_FilePathsAndFiles(t *testing.T) {
+@@ -1228,7 +1230,7 @@ func TestCopyDir_SymlinkWithinWatchDir(t *testing.T) {
+ 	// Create a real file and a directory with a symlink pointing within WatchDir
+ 	createTestFile(t, env.ProjectDir, "realdir/target.txt", "symlink content")
+ 	require.NoError(t, os.MkdirAll(filepath.Join(env.ProjectDir, "srcdir"), 0o755))
+-	require.NoError(t, os.Symlink(filepath.Join(env.ProjectDir, "realdir"), filepath.Join(env.ProjectDir, "srcdir", "link-to-real")))
++	testfs.Symlink(t, filepath.Join(env.ProjectDir, "realdir"), filepath.Join(env.ProjectDir, "srcdir", "link-to-real"))
+ 
+ 	dstDir := filepath.Join(env.ProjectDir, "dstdir")
+ 	err := copyDir(filepath.Join(env.ProjectDir, "srcdir"), dstDir)
+@@ -1249,7 +1251,7 @@ func TestCopyDir_SymlinkEscapingWatchDir_Skipped(t *testing.T) {
+ 	_ = os.WriteFile(filepath.Join(escapeTarget, "secret.txt"), []byte("secret"), 0o644)
+ 
+ 	require.NoError(t, os.MkdirAll(filepath.Join(env.ProjectDir, "srcdir"), 0o755))
+-	require.NoError(t, os.Symlink(escapeTarget, filepath.Join(env.ProjectDir, "srcdir", "escape-link")))
++	testfs.Symlink(t, escapeTarget, filepath.Join(env.ProjectDir, "srcdir", "escape-link"))
+ 
+ 	dstDir := filepath.Join(env.ProjectDir, "dstdir")
+ 	err := copyDir(filepath.Join(env.ProjectDir, "srcdir"), dstDir)
+@@ -1267,7 +1269,7 @@ func TestCopyDir_SymlinkEvalFails_Skipped(t *testing.T) {
+ 
+ 	// Create a dangling symlink (target doesn't exist)
+ 	require.NoError(t, os.MkdirAll(filepath.Join(env.ProjectDir, "srcdir"), 0o755))
+-	require.NoError(t, os.Symlink("/nonexistent/path/xyz", filepath.Join(env.ProjectDir, "srcdir", "dangling")))
++	testfs.Symlink(t, "/nonexistent/path/xyz", filepath.Join(env.ProjectDir, "srcdir", "dangling"))
+ 
+ 	dstDir := filepath.Join(env.ProjectDir, "dstdir")
+ 	err := copyDir(filepath.Join(env.ProjectDir, "srcdir"), dstDir)
+@@ -1291,7 +1293,7 @@ func TestCopyDir_SymlinkToDir_WithinWatchDir(t *testing.T) {
+ 	// Create a directory and a symlink pointing to it within WatchDir
+ 	createTestFile(t, env.ProjectDir, "realdir/nested/file.txt", "nested content")
+ 	require.NoError(t, os.MkdirAll(filepath.Join(env.ProjectDir, "srcdir"), 0o755))
+-	require.NoError(t, os.Symlink(filepath.Join(env.ProjectDir, "realdir"), filepath.Join(env.ProjectDir, "srcdir", "link-dir")))
++	testfs.Symlink(t, filepath.Join(env.ProjectDir, "realdir"), filepath.Join(env.ProjectDir, "srcdir", "link-dir"))
+ 
+ 	dstDir := filepath.Join(env.ProjectDir, "dstdir")
+ 	err := copyDir(filepath.Join(env.ProjectDir, "srcdir"), dstDir)
+@@ -1725,7 +1727,7 @@ func TestBuildChatRequestFromQueue_FilePathsAndFiles(t *testing.T) {
  		CreatedAt: time.Now().Format(time.RFC3339),
  	}
  
@@ -998,6 +1253,194 @@ index ecb53c46104b991aeaf3ae09ee80b9b7d4f01314..d1ed7f685fd2c7a95b69a5aeeeb395e4
  	require.NoError(t, err)
  	require.NotNil(t, req)
  	assert.Contains(t, req.Prompt, "review these files")
+@@ -1754,7 +1756,7 @@ func TestServeFileArchive_SymlinkEscapingRootPaths(t *testing.T) {
+ 	require.NoError(t, os.MkdirAll(escapeTarget, 0o755))
+ 	defer func() { _ = os.RemoveAll(escapeTarget) }()
+ 	_ = os.WriteFile(filepath.Join(escapeTarget, "secret.txt"), []byte("secret"), 0o644)
+-	require.NoError(t, os.Symlink(escapeTarget, filepath.Join(archiveDir, "escape-link")))
++	testfs.Symlink(t, escapeTarget, filepath.Join(archiveDir, "escape-link"))
+ 
+ 	req := newRequest(t, http.MethodPost, "/api/file/archive", map[string]any{
+ 		"paths": []string{"archivedir"},
+diff --git a/internal/handler/file_ignored_test.go b/internal/handler/file_ignored_test.go
+index 1ff4982202c20487f3b2c8cca95d0f87e4d33845..5a26bebfd92a9ab430ce414c6f9a15846832c4f4 100644
+--- a/internal/handler/file_ignored_test.go
++++ b/internal/handler/file_ignored_test.go
+@@ -10,6 +10,8 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -315,9 +317,9 @@ func TestListDir_IgnoredFlagSymlink(t *testing.T) {
+ 	require.NoError(t, os.MkdirAll(filepath.Join(env.ProjectDir, "ignored-dir"), 0o755))
+ 	require.NoError(t, os.MkdirAll(filepath.Join(env.ProjectDir, "realdir"), 0o755))
+ 	createTestFile(t, env.ProjectDir, "ignored-file.txt", "i\n")
+-	require.NoError(t, os.Symlink("realdir", filepath.Join(env.ProjectDir, "link-to-dir")))
+-	require.NoError(t, os.Symlink("ignored-dir", filepath.Join(env.ProjectDir, "link-to-ignored-dir")))
+-	require.NoError(t, os.Symlink("ignored-file.txt", filepath.Join(env.ProjectDir, "link.ignored")))
++	testfs.Symlink(t, "realdir", filepath.Join(env.ProjectDir, "link-to-dir"))
++	testfs.Symlink(t, "ignored-dir", filepath.Join(env.ProjectDir, "link-to-ignored-dir"))
++	testfs.Symlink(t, "ignored-file.txt", filepath.Join(env.ProjectDir, "link.ignored"))
+ 
+ 	got := ignoredFlags(t, env.ProjectDir, "")
+ 
+diff --git a/internal/handler/file_test.go b/internal/handler/file_test.go
+index c22727c4551cb5767bf74116faea639cedfbb7f4..99c2fe4af591fe4c33d188f7fb036ed33a3d5d60 100644
+--- a/internal/handler/file_test.go
++++ b/internal/handler/file_test.go
+@@ -13,6 +13,8 @@ import (
+ 	"syscall"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -1056,7 +1058,7 @@ func TestBuildDirEntries_SymlinkToDir(t *testing.T) {
+ 	defer teardown()
+ 
+ 	_ = os.MkdirAll(filepath.Join(env.ProjectDir, "realtarget"), 0o755)
+-	require.NoError(t, os.Symlink("realtarget", filepath.Join(env.ProjectDir, "linked")))
++	testfs.Symlink(t, "realtarget", filepath.Join(env.ProjectDir, "linked"))
+ 
+ 	byName := listDirItems(t, env.ProjectDir)
+ 
+@@ -1072,7 +1074,7 @@ func TestBuildDirEntries_SymlinkToDir_Navigable(t *testing.T) {
+ 	defer teardown()
+ 
+ 	_ = os.MkdirAll(filepath.Join(env.ProjectDir, "realtarget"), 0o755)
+-	require.NoError(t, os.Symlink("realtarget", filepath.Join(env.ProjectDir, "linked")))
++	testfs.Symlink(t, "realtarget", filepath.Join(env.ProjectDir, "linked"))
+ 	createTestFile(t, filepath.Join(env.ProjectDir, "realtarget"), "inner.txt", "hi")
+ 
+ 	// Navigate into the symlinked directory.
+@@ -1095,7 +1097,7 @@ func TestBuildDirEntries_SymlinkToFile(t *testing.T) {
+ 	defer teardown()
+ 
+ 	createTestFile(t, env.ProjectDir, "real.txt", "content")
+-	require.NoError(t, os.Symlink("real.txt", filepath.Join(env.ProjectDir, "link.txt")))
++	testfs.Symlink(t, "real.txt", filepath.Join(env.ProjectDir, "link.txt"))
+ 
+ 	byName := listDirItems(t, env.ProjectDir)
+ 
+@@ -1110,7 +1112,7 @@ func TestBuildDirEntries_DanglingSymlink(t *testing.T) {
+ 	env, teardown := setupTestEnv(t)
+ 	defer teardown()
+ 
+-	require.NoError(t, os.Symlink("missing-target", filepath.Join(env.ProjectDir, "dangling")))
++	testfs.Symlink(t, "missing-target", filepath.Join(env.ProjectDir, "dangling"))
+ 
+ 	byName := listDirItems(t, env.ProjectDir)
+ 
+@@ -1133,7 +1135,7 @@ func TestBuildDirEntries_SymlinkEscapingBase_ReportsTarget(t *testing.T) {
+ 	// Target lives outside the project (but still within the watch dir/root).
+ 	_ = os.MkdirAll(filepath.Join(env.WatchDir, "outside"), 0o755)
+ 	createTestFile(t, env.WatchDir, "outside/secret.txt", "secret")
+-	require.NoError(t, os.Symlink(filepath.Join(env.WatchDir, "outside"), filepath.Join(env.ProjectDir, "escape")))
++	testfs.Symlink(t, filepath.Join(env.WatchDir, "outside"), filepath.Join(env.ProjectDir, "escape"))
+ 
+ 	byName := listDirItems(t, env.ProjectDir)
+ 
+@@ -1176,7 +1178,7 @@ func TestBuildDirEntries_SymlinkOutsideEveryRoot_NotNavigable(t *testing.T) {
+ 	// The parent of the watch dir is outside the only configured root.
+ 	outside := filepath.Join(filepath.Dir(env.WatchDir), "outside-every-root")
+ 	_ = os.MkdirAll(outside, 0o755)
+-	require.NoError(t, os.Symlink(outside, filepath.Join(env.ProjectDir, "escape")))
++	testfs.Symlink(t, outside, filepath.Join(env.ProjectDir, "escape"))
+ 
+ 	byName := listDirItems(t, env.ProjectDir)
+ 
+@@ -1989,9 +1991,8 @@ func TestGetFile_BrokenSymlink(t *testing.T) {
+ 
+ 		// Create a dangling symlink (target doesn't exist)
+ 		linkPath := filepath.Join(env.ProjectDir, "broken_link")
+-		if err := os.Symlink("/nonexistent/target/file.txt", linkPath); err != nil {
+-			t.Fatalf("failed to create symlink: %v", err)
+-		}
++		target := filepath.Join(env.ProjectDir, "nonexistent", "file.txt")
++		testfs.Symlink(t, target, linkPath)
+ 
+ 		req := newRequest(t, http.MethodGet, "/api/fs/file/broken_link", nil)
+ 		withProjectCookie(req, env.ProjectDir)
+@@ -2007,7 +2008,7 @@ func TestGetFile_BrokenSymlink(t *testing.T) {
+ 			assert.Equal(t, "BrokenSymlink", errKey["key"])
+ 			details, _ := errKey["details"].(map[string]any)
+ 			if details != nil {
+-				assert.Equal(t, "/nonexistent/target/file.txt", details["Target"])
++				assert.Equal(t, target, details["Target"])
+ 			}
+ 		}
+ 	})
+@@ -2019,9 +2020,7 @@ func TestGetFile_BrokenSymlink(t *testing.T) {
+ 		// Create a real file and a symlink pointing to it
+ 		createTestFile(t, env.ProjectDir, "real_file.txt", "hello from real file")
+ 		linkPath := filepath.Join(env.ProjectDir, "good_link")
+-		if err := os.Symlink("real_file.txt", linkPath); err != nil {
+-			t.Fatalf("failed to create symlink: %v", err)
+-		}
++		testfs.Symlink(t, "real_file.txt", linkPath)
+ 
+ 		req := newRequest(t, http.MethodGet, "/api/fs/file/good_link", nil)
+ 		withProjectCookie(req, env.ProjectDir)
+@@ -2412,8 +2411,7 @@ func TestHandleStatError(t *testing.T) {
+ 
+ 		// Create a broken symlink
+ 		brokenLink := filepath.Join(env.ProjectDir, "broken_link")
+-		err := os.Symlink("/nonexistent/target", brokenLink)
+-		require.NoError(t, err)
++		testfs.Symlink(t, filepath.Join(env.ProjectDir, "nonexistent"), brokenLink)
+ 
+ 		w := httptest.NewRecorder()
+ 		req := httptest.NewRequest(http.MethodGet, "/api/fs/file/test", http.NoBody)
+diff --git a/internal/handler/fonts_test.go b/internal/handler/fonts_test.go
+index b17bd6d06ce510186d6a62fdf78d87d61f7404cb..ad0fe107f1a7adc25ef7a9c88c370148434bfbc7 100644
+--- a/internal/handler/fonts_test.go
++++ b/internal/handler/fonts_test.go
+@@ -10,6 +10,8 @@ import (
+ 	"runtime"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -178,7 +180,7 @@ func TestServeFontFile_SymlinkEscapeRejected(t *testing.T) {
+ 	outside := filepath.Join(filepath.Dir(fontsDir), "secret.txt")
+ 	require.NoError(t, os.WriteFile(outside, []byte("secret"), 0o644))
+ 	require.NoError(t, os.MkdirAll(fontsDir, 0o755))
+-	require.NoError(t, os.Symlink(outside, filepath.Join(fontsDir, "evil.ttf")))
++	testfs.Symlink(t, outside, filepath.Join(fontsDir, "evil.ttf"))
+ 
+ 	req := httptest.NewRequest(http.MethodGet, "/api/fonts/file?name=evil.ttf", http.NoBody)
+ 	withAuthCookie(req, model.SessionToken)
+diff --git a/internal/handler/git_test.go b/internal/handler/git_test.go
+index 861044a4c3fe8531b8918ad1b57cdf6be7fba281..dfe15066c6fc70b94562cb8906f620dcd8f19b85 100644
+--- a/internal/handler/git_test.go
++++ b/internal/handler/git_test.go
+@@ -12,6 +12,8 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -3411,7 +3413,7 @@ func TestResolveSymlinkPath(t *testing.T) {
+ 	require.NoError(t, os.WriteFile(realFile, []byte("test"), 0o644))
+ 
+ 	linkPath := filepath.Join(tmpDir, "link")
+-	require.NoError(t, os.Symlink(realFile, linkPath))
++	testfs.Symlink(t, realFile, linkPath)
+ 
+ 	// Resolving a symlink should return the fully resolved target.
+ 	// On macOS, EvalSymlinks resolves /var → /private/var for symlink targets
 diff --git a/internal/handler/handler.go b/internal/handler/handler.go
 index aae596c7d87a2afe2914e84650b3240e9f453465..ebfb05657721d3eee8cac418fdb9cd409d647cb6 100644
 --- a/internal/handler/handler.go
@@ -1076,6 +1519,18 @@ index 6569118131a924ff965ec1c37f7d14f8875e9c6c..601c565788b6b0cbe750e7b6131541d4
  	case errors.Is(err, service.ErrProviderInvalid):
  		detail := map[string]any{jsonKeyReason: err.Error()}
  		// Carry the offending field so the form can replace the raw reason with
+diff --git a/internal/handler/providers_test.go b/internal/handler/providers_test.go
+index 18671edada786b3d584c28bff9ec8ce9b857fbf7..7836cb756a3fc59bc3fbd839b43237ffafe33810 100644
+--- a/internal/handler/providers_test.go
++++ b/internal/handler/providers_test.go
+@@ -27,6 +27,7 @@ func setupProvidersHandlerTest(t *testing.T) {
+ 	// Isolate the home directory: config-file backends (codex) write there.
+ 	home := t.TempDir()
+ 	t.Setenv("HOME", home)
++	t.Setenv("USERPROFILE", home)
+ 	origDataDir := model.DataDir
+ 	model.DataDir = filepath.Join(home, ".clawbench")
+ 	t.Cleanup(func() { model.DataDir = origDataDir })
 diff --git a/internal/handler/queue.go b/internal/handler/queue.go
 index 49c9846ce93b44783b274c00920b6595d28fa6fb..3fa269b787c8ef0c33e6dde46aa0f20293660192 100644
 --- a/internal/handler/queue.go
@@ -1106,7 +1561,7 @@ index 49c9846ce93b44783b274c00920b6595d28fa6fb..3fa269b787c8ef0c33e6dde46aa0f202
  	// turn already ran) should not kill the current turn, and interrupting with
  	// nothing queued would stop the reply and have nothing to run — a net loss.
 diff --git a/internal/handler/settings.go b/internal/handler/settings.go
-index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..b3145e14a3637d7843060259762f9aed587fa1d7 100644
+index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..7710942c130060a5128322d7a89f6f9b3a8e0a63 100644
 --- a/internal/handler/settings.go
 +++ b/internal/handler/settings.go
 @@ -70,6 +70,10 @@ var hotReloadFields = map[string]bool{
@@ -1204,7 +1659,7 @@ index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..b3145e14a3637d7843060259762f9aed
  	// Sort changed fields for deterministic response
  	sort.Strings(changedFields)
  
-@@ -2491,6 +2516,74 @@ func applySTTTencentPatch(cfg *model.STTTencentConfig, patch map[string]any) {
+@@ -2491,6 +2516,94 @@ func applySTTTencentPatch(cfg *model.STTTencentConfig, patch map[string]any) {
  	}
  }
  
@@ -1216,21 +1671,9 @@ index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..b3145e14a3637d7843060259762f9aed
 +		}
 +	}
 +	if raw, present := chat["translate_scopes"]; present {
-+		values, ok := raw.([]any)
-+		if !ok {
-+			return fmt.Errorf("chat.translate_scopes must be a string array")
-+		}
-+		scopes := make([]string, 0, len(values))
-+		for _, rawScope := range values {
-+			scope, _ := rawScope.(string)
-+			switch scope {
-+			case model.TranslateScopeResult, model.TranslateScopeProcess, model.TranslateScopeAskQuestions:
-+				if !slices.Contains(scopes, scope) {
-+					scopes = append(scopes, scope)
-+				}
-+			default:
-+				return fmt.Errorf("invalid translate scope")
-+			}
++		scopes, err := parseTranslationScopes(raw)
++		if err != nil {
++			return err
 +		}
 +		chat["translate_scopes"] = scopes
 +	}
@@ -1245,21 +1688,33 @@ index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..b3145e14a3637d7843060259762f9aed
 +		}
 +	}
 +	if providerChanged {
-+		cfg.ProviderID = 0
-+		if provider != nil {
-+			n, ok := provider.(float64)
-+			if !ok || n < 0 || n >= 1<<63 || float64(int64(n)) != n {
-+				return fmt.Errorf("chat.translate_provider_id must be a positive provider id, zero or null")
-+			}
-+			cfg.ProviderID = int64(n)
++		id, err := translationProviderID(provider)
++		if err != nil {
++			return err
 +		}
++		cfg.ProviderID = id
 +		if cfg.ProviderID == 0 {
 +			chat["translate_provider_id"] = nil
 +		}
 +	}
-+	if cfg.ProviderID == 0 || !(providerChanged || modelChanged) {
++	if cfg.ProviderID == 0 || (!providerChanged && !modelChanged) {
 +		return nil
 +	}
++	return validateTranslationBinding(cfg)
++}
++
++func translationProviderID(provider any) (int64, error) {
++	if provider == nil {
++		return 0, nil
++	}
++	n, ok := provider.(float64)
++	if !ok || n < 0 || n >= 1<<63 || float64(int64(n)) != n {
++		return 0, fmt.Errorf("chat.translate_provider_id must be a positive provider id, zero or null")
++	}
++	return int64(n), nil
++}
++
++func validateTranslationBinding(cfg model.TranslationSettings) error {
 +	p := model.GetProvider(cfg.ProviderID)
 +	if p == nil {
 +		return fmt.Errorf("chat.translate_provider_id: provider %d not found", cfg.ProviderID)
@@ -1276,10 +1731,30 @@ index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..b3145e14a3637d7843060259762f9aed
 +	return nil
 +}
 +
++func parseTranslationScopes(raw any) ([]string, error) {
++	values, ok := raw.([]any)
++	if !ok {
++		return nil, fmt.Errorf("chat.translate_scopes must be a string array")
++	}
++	scopes := make([]string, 0, len(values))
++	for _, rawScope := range values {
++		scope, _ := rawScope.(string)
++		switch scope {
++		case model.TranslateScopeResult, model.TranslateScopeProcess, model.TranslateScopeAskQuestions:
++			if !slices.Contains(scopes, scope) {
++				scopes = append(scopes, scope)
++			}
++		default:
++			return nil, fmt.Errorf("invalid translate scope")
++		}
++	}
++	return scopes, nil
++}
++
  func validatePatchValues(patch map[string]any) error { //nolint:gocognit,gocyclo // exhaustive config validation
  	// language: only locales the bundled translation tables actually carry.
  	// An unknown value would make every background-localized string fall back
-@@ -3314,6 +3407,23 @@ func applyConfigPatch(patch map[string]any) { //nolint:gocognit,gocyclo // exhau
+@@ -3314,6 +3427,23 @@ func applyConfigPatch(patch map[string]any) { //nolint:gocognit,gocyclo // exhau
  		if v, ok := chat["system_prompt_interval"].(float64); ok {
  			cfg.Chat.SystemPromptInterval = int(v)
  		}
@@ -1303,6 +1778,134 @@ index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..b3145e14a3637d7843060259762f9aed
  		if v, ok := chat["recommend_enabled"].(bool); ok {
  			cfg.Chat.RecommendEnabled = v
  		}
+diff --git a/internal/handler/settings_sentinel_windows.go b/internal/handler/settings_sentinel_windows.go
+index f03d82420d16b930551918b1b5271346acb91e8b..ec2345aaff829ff71e85f711a176c4c960a7426b 100644
+--- a/internal/handler/settings_sentinel_windows.go
++++ b/internal/handler/settings_sentinel_windows.go
+@@ -3,6 +3,7 @@
+ package handler
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"log/slog"
+ 	"os"
+@@ -19,7 +20,7 @@ func launchSentinel() (*exec.Cmd, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to get executable path: %w", err)
+ 	}
+-	// cmd.exe does NOT honour single quotes — `cmd /c 'C:\x\clawbench.exe'`
++	// cmd.exe does NOT honor single quotes — `cmd /c 'C:\x\clawbench.exe'`
+ 	// fails with "is not recognized". The POSIX shellQuote used by the Unix
+ 	// sentinel therefore cannot be reused here: quoting the ARGS with it (the
+ 	// original bug) did not fail loudly, it delivered `'--port'` as a literal
+@@ -28,7 +29,7 @@ func launchSentinel() (*exec.Cmd, error) {
+ 	// buildWindowsSentinelScript applies the CommandLineToArgvW rules instead;
+ 	// see settings_winarg.go for why they live outside the build tag.
+ 	sentinelScript := buildWindowsSentinelScript(exe, os.Args[1:], os.Getpid())
+-	cmd := exec.Command("cmd", "/c", sentinelScript)
++	cmd := exec.CommandContext(context.Background(), "cmd", "/c", sentinelScript) //nolint:gosec // The sentinel uses local startup arguments and the installed executable.
+ 
+ 	cmd.Stdout = os.Stdout
+ 	cmd.Stderr = os.Stderr
+diff --git a/internal/handler/symlink_search_test.go b/internal/handler/symlink_search_test.go
+index b0e964cdd5126d0b3ddb961b9a669df613231c10..1d8a2730ddc0e19ac638c1b0072580a629b33d4e 100644
+--- a/internal/handler/symlink_search_test.go
++++ b/internal/handler/symlink_search_test.go
+@@ -16,6 +16,8 @@ import (
+ 	"path/filepath"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -32,7 +34,7 @@ func newSymlinkFixture(t *testing.T, env *testEnv) symlinkFixture {
+ 	externalDir := filepath.Join(env.WatchDir, "external", "data")
+ 	require.NoError(t, os.MkdirAll(externalDir, 0o755))
+ 	linkPath := filepath.Join(env.ProjectDir, "data")
+-	require.NoError(t, os.Symlink(externalDir, linkPath))
++	testfs.Symlink(t, externalDir, linkPath)
+ 	return symlinkFixture{externalDir: externalDir, linkPath: linkPath}
+ }
+ 
+@@ -87,7 +89,7 @@ func TestDirSearch_FindsFilesBehindSymlinkedFile(t *testing.T) {
+ 
+ 	target := filepath.Join(env.WatchDir, "external", "notes.md")
+ 	createTestFile(t, filepath.Dir(target), "notes.md", "0123456789")
+-	require.NoError(t, os.Symlink(target, filepath.Join(env.ProjectDir, "readme.md")))
++	testfs.Symlink(t, target, filepath.Join(env.ProjectDir, "readme.md"))
+ 
+ 	hits := dirSearchHits(t, env.ProjectDir, "readme")
+ 
+@@ -106,7 +108,7 @@ func TestDirSearch_DoesNotFollowSymlinkOutsideEveryRoot(t *testing.T) {
+ 	// Windows 上另一个盘符。浏览把这种链接显示成不可进入的文件，搜索也不进。
+ 	outsideEveryRoot := canonPath(t.TempDir())
+ 	createTestFile(t, outsideEveryRoot, "secret.txt", "hidden")
+-	require.NoError(t, os.Symlink(outsideEveryRoot, filepath.Join(env.ProjectDir, "out")))
++	testfs.Symlink(t, outsideEveryRoot, filepath.Join(env.ProjectDir, "out"))
+ 
+ 	hits := dirSearchHits(t, env.ProjectDir, "secret")
+ 	assert.Empty(t, hits, "根目录之外的链接目标不能被搜到")
+@@ -122,7 +124,7 @@ func TestDirSearch_SymlinkLoopTerminates(t *testing.T) {
+ 
+ 	createTestFile(t, env.ProjectDir, "a/main.go", "package main")
+ 	// 指回自己的祖先：跟随的遍历必须发现它绕回来了。
+-	require.NoError(t, os.Symlink(filepath.Join(env.ProjectDir, "a"), filepath.Join(env.ProjectDir, "a", "loop")))
++	testfs.Symlink(t, filepath.Join(env.ProjectDir, "a"), filepath.Join(env.ProjectDir, "a", "loop"))
+ 
+ 	hits := dirSearchHits(t, env.ProjectDir, "main")
+ 
+@@ -136,7 +138,7 @@ func TestContentSearch_FollowsSymlinkedFile(t *testing.T) {
+ 
+ 	target := filepath.Join(env.WatchDir, "external", "notes.txt")
+ 	createTestFile(t, filepath.Dir(target), "notes.txt", "line one\nTODO: fix this\n")
+-	require.NoError(t, os.Symlink(target, filepath.Join(env.ProjectDir, "notes.txt")))
++	testfs.Symlink(t, target, filepath.Join(env.ProjectDir, "notes.txt"))
+ 
+ 	req := contentSearchRequest(t, env.ProjectDir, "path=&q=TODO")
+ 	w := callHandler(ContentSearch, req)
+diff --git a/internal/httpx/httpx_test.go b/internal/httpx/httpx_test.go
+index a21ed767e65fbf9bb6347bbe578cde6d425b6ecf..d6e18bbefb7353d7bec966e822ac5ed541be3e74 100644
+--- a/internal/httpx/httpx_test.go
++++ b/internal/httpx/httpx_test.go
+@@ -9,6 +9,8 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -261,7 +263,7 @@ func TestResolveReadPath_AllowsSymlinkEscapeUnderRoot(t *testing.T) {
+ 	require.NoError(t, os.MkdirAll(project, 0o755))
+ 	require.NoError(t, os.MkdirAll(external, 0o755))
+ 	require.NoError(t, os.WriteFile(filepath.Join(external, "a.txt"), []byte("x"), 0o644))
+-	require.NoError(t, os.Symlink(external, filepath.Join(project, "data")))
++	testfs.Symlink(t, external, filepath.Join(project, "data"))
+ 
+ 	abs, ok := ResolveReadPath(project, "data/a.txt")
+ 	require.True(t, ok, "链接指向的文件必须可读")
+@@ -294,7 +296,7 @@ func TestResolveReadPath_RejectsTargetOutsideEveryRoot(t *testing.T) {
+ 	require.NoError(t, os.MkdirAll(project, 0o755))
+ 	elsewhere := t.TempDir() // 不在任何根下
+ 	require.NoError(t, os.WriteFile(filepath.Join(elsewhere, "secret.txt"), []byte("x"), 0o644))
+-	require.NoError(t, os.Symlink(elsewhere, filepath.Join(project, "out")))
++	testfs.Symlink(t, elsewhere, filepath.Join(project, "out"))
+ 
+ 	_, ok := ResolveReadPath(project, "out/secret.txt")
+ 	assert.False(t, ok, "链接目标在根之外，和绝对路径同一口径：拒绝")
+@@ -347,7 +349,7 @@ func TestResolveReadPath_RejectsUnresolvableSymlink(t *testing.T) {
+ 
+ 	project := filepath.Join(root, "project")
+ 	require.NoError(t, os.MkdirAll(project, 0o755))
+-	require.NoError(t, os.Symlink("loop", filepath.Join(project, "loop")))
++	testfs.Symlink(t, "loop", filepath.Join(project, "loop"))
+ 
+ 	_, ok := ResolveReadPath(project, "loop")
+ 	assert.False(t, ok, "解析不出目标的链接没有可读内容，必须拒绝")
 diff --git a/internal/i18n/locales/active.en.yaml b/internal/i18n/locales/active.en.yaml
 index 98ca4dd0407aaf6e248d963da7277d12d7178d1a..8d222b615411d1d25138b119d65c0957963f5913 100644
 --- a/internal/i18n/locales/active.en.yaml
@@ -1347,6 +1950,160 @@ index 38075dc448da28cb4020021ca9ee747cd80c8c78..fd3fffe54f335704bbff620eb4433e77
  KBReasonPrivateAddress: 这个地址属于内网（本机、局域网或云元数据地址），不能添加
  ScheduledSendAtRequired: 请选择发送时间
  ScheduledSendAtInPast: 发送时间必须晚于当前时间
+diff --git a/internal/inputinject/event.go b/internal/inputinject/event.go
+index 9d65b5a212cb66845648edcf6a4b4a4c66b316f9..f25742d8d40c75bba71eff90832d14754f6d2171 100644
+--- a/internal/inputinject/event.go
++++ b/internal/inputinject/event.go
+@@ -53,6 +53,8 @@ var ErrUnsupported = errors.New("input injection is not supported on this platfo
+ // maxTextRunes bounds one typed string so a stuck key cannot flood the desktop.
+ const maxTextRunes = 512
+ 
++const pointerDown = "down"
++
+ // ParseLine decodes one NDJSON command.
+ //
+ // Unknown kinds are rejected rather than ignored: a typo in the renderer should
+@@ -78,7 +80,7 @@ func ParseLine(line string) (Event, error) {
+ // Long text is truncated in place, so the caller gets the trimmed value.
+ func (ev *Event) validate() error {
+ 	switch ev.Kind {
+-	case "move", "down", "up", "wheel":
++	case "move", pointerDown, "up", "wheel":
+ 		return ev.validatePointer()
+ 	case "key":
+ 		if _, ok := VirtualKey(ev.Key); !ok {
+@@ -162,7 +164,7 @@ var namedKeys = map[string]uint16{
+ 	"left":       0x25,
+ 	"up":         0x26,
+ 	"right":      0x27,
+-	"down":       0x28,
++	pointerDown:  0x28,
+ 	"insert":     0x2D,
+ 	"delete":     0x2E,
+ 	"del":        0x2E,
+diff --git a/internal/inputinject/inject_windows.go b/internal/inputinject/inject_windows.go
+index b0c23b76856df75c90a782e37dcc4feec24560d5..21c5f860cf9bce4f3beea7ced64ed3ed12cbd4e3 100644
+--- a/internal/inputinject/inject_windows.go
++++ b/internal/inputinject/inject_windows.go
+@@ -58,8 +58,8 @@ type winInput struct {
+ 
+ func mouseInput(dx, dy int32, data uint32, flags uint32) winInput {
+ 	in := winInput{typ: inputMouse}
+-	binary.LittleEndian.PutUint32(in.data[0:], uint32(dx))
+-	binary.LittleEndian.PutUint32(in.data[4:], uint32(dy))
++	binary.LittleEndian.PutUint32(in.data[0:], uint32(dx)) //nolint:gosec // Preserve the Win32 LONG's signed bit pattern.
++	binary.LittleEndian.PutUint32(in.data[4:], uint32(dy)) //nolint:gosec // Preserve the Win32 LONG's signed bit pattern.
+ 	binary.LittleEndian.PutUint32(in.data[8:], data)
+ 	binary.LittleEndian.PutUint32(in.data[12:], flags)
+ 	// time and dwExtraInfo stay zero: the system fills them in.
+@@ -76,7 +76,7 @@ func keyInput(vk, scan uint16, flags uint32) winInput {
+ 
+ func systemMetric(index uintptr) int32 {
+ 	v, _, _ := procGetSystemMetrics.Call(index)
+-	return int32(v)
++	return int32(v) //nolint:gosec // GetSystemMetrics returns a signed 32-bit Win32 int.
+ }
+ 
+ // virtualScreen reports the bounding box of ALL monitors.
+@@ -96,12 +96,12 @@ func send(inputs []winInput) error {
+ 	}
+ 	n, _, err := procSendInput.Call(
+ 		uintptr(len(inputs)),
+-		uintptr(unsafe.Pointer(&inputs[0])),
++		uintptr(unsafe.Pointer(&inputs[0])), //nolint:gosec // SendInput requires a pointer to the first record.
+ 		unsafe.Sizeof(inputs[0]),
+ 	)
+ 	if n == 0 {
+ 		// Almost always UIPI: the target window runs elevated and we do not.
+-		return fmt.Errorf("SendInput rejected the event: %v", err)
++		return fmt.Errorf("SendInput rejected the event: %w", err)
+ 	}
+ 	return nil
+ }
+@@ -130,26 +130,8 @@ func buttonFlags(button int, down bool) (uint32, bool) {
+ // Apply injects one event.
+ func Apply(ev Event) error {
+ 	switch ev.Kind {
+-	case "move", "down", "up":
+-		// The normalised coordinate describes the CAPTURED PICTURE. That picture
+-		// is one display, not the whole virtual desktop: `Bounds` says where it
+-		// sits, so a click on the second monitor lands on the second monitor.
+-		// Without bounds (a capture that did not report its display) the
+-		// fraction covers every monitor, which is what this did before.
+-		vx, vy, vw, vh := virtualScreen()
+-		dx, dy, err := AbsolutePointer(ev, vx, vy, vw, vh)
+-		if err != nil {
+-			return err
+-		}
+-		flags := uint32(mouseMove | mouseAbsolute | mouseVirtualDesk)
+-		if ev.Kind == "down" || ev.Kind == "up" {
+-			btn, ok := buttonFlags(ev.Button, ev.Kind == "down")
+-			if !ok {
+-				return fmt.Errorf("unsupported button %d", ev.Button)
+-			}
+-			flags |= btn
+-		}
+-		return send([]winInput{mouseInput(dx, dy, 0, flags)})
++	case "move", pointerDown, "up":
++		return applyPointer(ev)
+ 
+ 	case "wheel":
+ 		if ev.Delta == 0 {
+@@ -174,7 +156,7 @@ func Apply(ev Event) error {
+ 				amount = wheelDelta
+ 			}
+ 		}
+-		return send([]winInput{mouseInput(0, 0, uint32(amount), mouseWheel)})
++		return send([]winInput{mouseInput(0, 0, uint32(amount), mouseWheel)}) //nolint:gosec // Win32 stores the signed wheel movement in a DWORD.
+ 
+ 	case "key":
+ 		vk, ok := VirtualKey(ev.Key)
+@@ -208,6 +190,25 @@ func Apply(ev Event) error {
+ 	return fmt.Errorf("unknown kind %q", ev.Kind)
+ }
+ 
++func applyPointer(ev Event) error {
++	// Coordinates are relative to the capture bounds when available. SendInput
++	// addresses the whole virtual desktop, including secondary monitors.
++	vx, vy, vw, vh := virtualScreen()
++	dx, dy, err := AbsolutePointer(ev, vx, vy, vw, vh)
++	if err != nil {
++		return err
++	}
++	flags := uint32(mouseMove | mouseAbsolute | mouseVirtualDesk)
++	if ev.Kind == pointerDown || ev.Kind == "up" {
++		button, ok := buttonFlags(ev.Button, ev.Kind == pointerDown)
++		if !ok {
++			return fmt.Errorf("unsupported button %d", ev.Button)
++		}
++		flags |= button
++	}
++	return send([]winInput{mouseInput(dx, dy, 0, flags)})
++}
++
+ // Supported reports whether this build can inject input at all.
+ func Supported() bool {
+ 	return true
+diff --git a/internal/mcp/proc_windows.go b/internal/mcp/proc_windows.go
+index 355281e98d4edcd5c622ba9f9b3b9b4903c2e3bb..018b19960efaa0f6ca51c0ff76ad542d595e677c 100644
+--- a/internal/mcp/proc_windows.go
++++ b/internal/mcp/proc_windows.go
+@@ -3,6 +3,7 @@
+ package mcp
+ 
+ import (
++	"context"
+ 	"os"
+ 	"os/exec"
+ 	"strconv"
+@@ -21,6 +22,6 @@ func killProcessGroup(proc *os.Process) {
+ 	if proc == nil || proc.Pid <= 0 {
+ 		return
+ 	}
+-	_ = exec.Command("taskkill", "/PID", strconv.Itoa(proc.Pid), "/T", "/F").Run()
++	_ = exec.CommandContext(context.Background(), "taskkill", "/PID", strconv.Itoa(proc.Pid), "/T", "/F").Run()
+ 	_ = proc.Kill()
+ }
 diff --git a/internal/model/agent.go b/internal/model/agent.go
 index d9d5a7c7207d2d5919058efe2834c6e702f66d0e..0b9539e33cbcebfd0425020f3169ebd9826dcbcb 100644
 --- a/internal/model/agent.go
@@ -1435,6 +2192,69 @@ index 4855a76c669d749a90fbd8426a8314c99503f4ca..7fa9de646638bf27a8b3ecfc7cfc36c6
  			skip_project_context INTEGER NOT NULL DEFAULT 0,
  			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
  			updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+diff --git a/internal/model/path_test.go b/internal/model/path_test.go
+index 3e4e698902ea165d175660d4e827b09495a476b8..92b54c01aebcfadcf0b2f7771ef66a6db4873ca8 100644
+--- a/internal/model/path_test.go
++++ b/internal/model/path_test.go
+@@ -6,6 +6,8 @@ import (
+ 	"runtime"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 
+ 	"github.com/stretchr/testify/assert"
+@@ -158,7 +160,7 @@ func TestValidatePath_SymlinkTraversal(t *testing.T) {
+ 	assert.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("sensitive"), 0o644))
+ 
+ 	// Create symlink inside base pointing to outside
+-	assert.NoError(t, os.Symlink(outside, filepath.Join(base, "escape")))
++	testfs.Symlink(t, outside, filepath.Join(base, "escape"))
+ 
+ 	// This should REJECT — symlink escapes the base directory
+ 	_, valid := model.ValidatePath(base, "escape/secret.txt")
+@@ -172,7 +174,7 @@ func TestValidatePath_SymlinkInsideProject(t *testing.T) {
+ 	assert.NoError(t, os.WriteFile(filepath.Join(base, "real", "file.txt"), []byte("ok"), 0o644))
+ 
+ 	// Symlink inside project pointing to another location also inside project
+-	assert.NoError(t, os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "link")))
++	testfs.Symlink(t, filepath.Join(base, "real"), filepath.Join(base, "link"))
+ 
+ 	// This should ACCEPT — symlink target is still within base
+ 	path, valid := model.ValidatePath(base, "link/file.txt")
+@@ -186,7 +188,7 @@ func TestValidatePath_NonExistentUnderSymlinkDir(t *testing.T) {
+ 	ensureDir(t, filepath.Join(base, "real"))
+ 
+ 	// Symlink inside project pointing to the real subdirectory
+-	assert.NoError(t, os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "link")))
++	testfs.Symlink(t, filepath.Join(base, "real"), filepath.Join(base, "link"))
+ 
+ 	// Creating a new file under the symlinked directory should be accepted
+ 	path, valid := model.ValidatePath(base, "link/newfile.txt")
+@@ -204,11 +206,11 @@ func TestValidatePath_SymlinkEscapeViaParent(t *testing.T) {
+ 
+ 	// The base directory itself is a symlink to outside
+ 	linkBase := filepath.Join(tmpDir, "linkbase")
+-	assert.NoError(t, os.Symlink(base, linkBase))
++	testfs.Symlink(t, base, linkBase)
+ 
+ 	// Trying to access a file that resolves outside via the symlinked base
+ 	assert.NoError(t, os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("sensitive"), 0o644))
+-	assert.NoError(t, os.Symlink(outside, filepath.Join(base, "escape")))
++	testfs.Symlink(t, outside, filepath.Join(base, "escape"))
+ 
+ 	// Even through the symlinked base, escaping should be rejected
+ 	_, valid := model.ValidatePath(linkBase, "escape/secret.txt")
+@@ -264,7 +266,7 @@ func TestValidatePath_NestedSymlinkStillEscapes(t *testing.T) {
+ 	ensureDir(t, outside)
+ 
+ 	// Double-nested symlink: base/link1 -> outside, outside/link2 -> /tmp
+-	assert.NoError(t, os.Symlink(outside, filepath.Join(base, "link1")))
++	testfs.Symlink(t, outside, filepath.Join(base, "link1"))
+ 
+ 	// Create file in outside
+ 	assert.NoError(t, os.WriteFile(filepath.Join(outside, "target.txt"), []byte("data"), 0o644))
 diff --git a/internal/model/refresh.go b/internal/model/refresh.go
 index c37cbfbb1652a491a3393959209c15e5703e0504..6a7d16c99fad81a80f2a37f2d1d198fee7f47a30 100644
 --- a/internal/model/refresh.go
@@ -1654,6 +2474,102 @@ index 0000000000000000000000000000000000000000..837522c78ef944e556b7d6a16b9c0350
 +	assert.Equal(t, "fixture", key)
 +	assert.Equal(t, "anthropic", format)
 +}
+diff --git a/internal/plugin/live/live_notes_import_extra_test.go b/internal/plugin/live/live_notes_import_extra_test.go
+index 5a34d60c7ce57d7642fce4bcadaa6e3071d420f8..d12aef0ecba90e00d78955f046cc5a995c0206fb 100644
+--- a/internal/plugin/live/live_notes_import_extra_test.go
++++ b/internal/plugin/live/live_notes_import_extra_test.go
+@@ -421,6 +421,26 @@ func writeFrames(t *testing.T, pattern string, n int) {
+ 	}
+ }
+ 
++func TestRenderImportFrames_LegacyFFmpegOption(t *testing.T) {
++	dir := t.TempDir()
++	exitErr := errors.New("ffmpeg exited")
++	calls := 0
++	stubMediaCommand(t, func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
++		calls++
++		if calls == 1 {
++			require.Contains(t, args, "-fps_mode")
++			return nil, []byte("Unrecognized option 'fps_mode'."), exitErr
++		}
++		require.Contains(t, args, "-vsync")
++		require.Contains(t, args, "vfr")
++		return []byte("frame 0"), nil, nil
++	})
++	out, _, err := renderImportFrames(context.Background(), "ffmpeg", "video.mp4", dir, "select=1")
++	require.NoError(t, err)
++	assert.Equal(t, "frame 0", string(out))
++	assert.Equal(t, 2, calls)
++}
++
+ // The pairing between ffmpeg's timestamps and the files it wrote is positional;
+ // getting it wrong attaches a picture to the wrong moment of the meeting.
+ func TestExtractImportFrames_PairsTimestampsWithFiles(t *testing.T) {
+diff --git a/internal/plugin/live/live_notes_import_frames.go b/internal/plugin/live/live_notes_import_frames.go
+index 5413da889720828bccfc620cd7c5f392986780b4..a3648b198a7ecfcf33187f2fc124cb3ff133e20f 100644
+--- a/internal/plugin/live/live_notes_import_frames.go
++++ b/internal/plugin/live/live_notes_import_frames.go
+@@ -73,13 +73,7 @@ func extractImportFrames(ctx context.Context, video, dir string, limit int) ([]i
+ 		`select='eq(n\,0)+gt(scene\,%s)',metadata=print:file=-,scale='min(%d,iw)':-2`,
+ 		liveNoteImportSceneThreshold, liveNoteImportFrameMaxWidth,
+ 	)
+-	cmdOut, stderr, runErr := runMediaCommand(ctx, bin,
+-		"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+-		"-i", video,
+-		"-vf", filter,
+-		"-vsync", "vfr", "-q:v", "4",
+-		filepath.Join(dir, "frame-%04d.jpg"),
+-	)
++	cmdOut, stderr, runErr := renderImportFrames(ctx, bin, video, dir, filter)
+ 	if runErr != nil {
+ 		return nil, fmt.Errorf("%w: %s", service.ErrLiveNoteImport, lastLogLine(string(stderr), runErr))
+ 	}
+@@ -107,6 +101,23 @@ func extractImportFrames(ctx context.Context, video, dir string, limit int) ([]i
+ 	return out, nil
+ }
+ 
++func renderImportFrames(ctx context.Context, bin, video, dir, filter string) ([]byte, []byte, error) {
++	render := func(syncOption string) ([]byte, []byte, error) {
++		return runMediaCommand(ctx, bin,
++			"-nostdin", "-hide_banner", "-loglevel", "error", "-y",
++			"-i", video,
++			"-vf", filter,
++			syncOption, "vfr", "-q:v", "4",
++			filepath.Join(dir, "frame-%04d.jpg"),
++		)
++	}
++	out, stderr, err := render("-fps_mode")
++	if err != nil && bytes.Contains(stderr, []byte("Unrecognized option 'fps_mode'")) {
++		return render("-vsync")
++	}
++	return out, stderr, err
++}
++
+ // hasVideoStream reports whether the file carries a picture at all.
+ //
+ // Checked up front so an audio-only import skips frame extraction instead of
+diff --git a/internal/plugin/live/live_notes_test.go b/internal/plugin/live/live_notes_test.go
+index 3712e4cf358b1cbc855e60bb4b0431ecf10d6baa..4b7629c498b4e90d30b1cb153919dfdd5e1098d7 100644
+--- a/internal/plugin/live/live_notes_test.go
++++ b/internal/plugin/live/live_notes_test.go
+@@ -19,6 +19,8 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 	"clawbench/internal/service"
+ 	"clawbench/internal/store"
+@@ -3089,7 +3091,7 @@ func TestArtifactErrorCode_MapsBudget(t *testing.T) {
+ func TestSameProjectPath(t *testing.T) {
+ 	dir := t.TempDir()
+ 	link := filepath.Join(t.TempDir(), "link")
+-	require.NoError(t, os.Symlink(dir, link))
++	testfs.Symlink(t, dir, link)
+ 
+ 	assert.True(t, sameProjectPath(dir, dir), "identical paths match")
+ 	assert.True(t, sameProjectPath(dir, link), "a symlink to the same dir matches")
 diff --git a/internal/service/agent_store.go b/internal/service/agent_store.go
 index 96a2d9cadaf7135ce7d874b6630ef6a6d0558cce..821a3984bdd839fe67d1aac7365375e2a842e3df 100644
 --- a/internal/service/agent_store.go
@@ -1749,10 +2665,20 @@ index 96a2d9cadaf7135ce7d874b6630ef6a6d0558cce..821a3984bdd839fe67d1aac7365375e2
  		// ProjectID IS copied: duplicating a project-only agent should produce
  		// another project-only agent. Inheriting the scope matches the user's
 diff --git a/internal/service/agent_store_test.go b/internal/service/agent_store_test.go
-index e3e721f7a7f496497650a193a8d0c42fb7da5a86..e2ea7441ca2bf6bf05d0b569c18c1e3e88298dfe 100644
+index e3e721f7a7f496497650a193a8d0c42fb7da5a86..e2d0547a952dde07f61604384c6840b1cdd3e2c4 100644
 --- a/internal/service/agent_store_test.go
 +++ b/internal/service/agent_store_test.go
-@@ -422,6 +422,20 @@ func TestSaveAgent_TransportIsDerivedNotPersisted(t *testing.T) {
+@@ -310,7 +310,8 @@ func TestAgentSchemaMatchesProduction(t *testing.T) {
+ 		"auto_approve": true, "disabled": true,
+ 		"project_id": true,
+ 		// Model-provider binding (NULL = use the CLI's own configuration).
+-		"provider_id": true,
++		"provider_id":         true,
++		"request_translation": true,
+ 		// Per-agent MCP enablement policy (JSON). The definitions live in
+ 		// config.yaml, not here — see model.MCPServerPolicy.
+ 		"mcp_servers": true,
+@@ -422,6 +423,20 @@ func TestSaveAgent_TransportIsDerivedNotPersisted(t *testing.T) {
  	assert.Equal(t, "", byID["pi"].DeriveTransport())
  }
  
@@ -1883,10 +2809,10 @@ index f4b92a9854024fba8e82b8611b74881499d5ce65..e1ee0ec7076f72f23e84915491987d52
  		"idx_history_session", "idx_history_session_id", "idx_history_session_stream", "idx_history_unread",
 diff --git a/internal/service/live_question_translation.go b/internal/service/live_question_translation.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..dd87df98efa36d0716fe9dc7501540685e775d52
+index 0000000000000000000000000000000000000000..b638de809d0eddaa93a625f96c9d5777cbe20b2d
 --- /dev/null
 +++ b/internal/service/live_question_translation.go
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,222 @@
 +package service
 +
 +import (
@@ -1941,9 +2867,9 @@ index 0000000000000000000000000000000000000000..dd87df98efa36d0716fe9dc750154068
 +
 +func questionsInBlock(b model.ContentBlock) []model.TranslatedAskQuestion {
 +	switch {
-+	case b.Type == "text" && strings.Contains(b.Text, "</clawbench-ask-question"):
++	case b.Type == contentKeyText && strings.Contains(b.Text, "</clawbench-ask-question"):
 +		return translationQuestions(askquestion.ToInputMap(askquestion.AllItems(askquestion.Extract(b.Text))))
-+	case b.Type == "tool_use" && strings.EqualFold(b.Name, "AskUserQuestion"):
++	case b.Type == eventTypeToolUse && strings.EqualFold(b.Name, "AskUserQuestion"):
 +		return translationQuestions(b.Input)
 +	}
 +	return nil
@@ -1958,26 +2884,11 @@ index 0000000000000000000000000000000000000000..dd87df98efa36d0716fe9dc750154068
 +		return
 +	}
 +	cfg := model.TranslationSettingsSnapshot()
-+	if !cfg.Enabled || cfg.ProviderID <= 0 || cfg.Model == "" || !slices.Contains(cfg.Scopes, model.TranslateScopeAskQuestions) {
++	if !allowsLiveQuestionTranslation(cfg) {
 +		return
 +	}
 +
-+	var block model.ContentBlock
-+	e.mu.Lock()
-+	if toolUpdate {
-+		if b := e.findToolBlock(event.Tool.ID); b != nil {
-+			block = *b
-+		}
-+	} else {
-+		for i := len(e.blocks) - 1; i >= 0; i-- {
-+			b := e.blocks[i]
-+			if b.ParentToolCallID == event.ParentToolCallID && b.Type == "text" {
-+				block = b
-+				break
-+			}
-+		}
-+	}
-+	e.mu.Unlock()
++	block := e.questionDeltaBlock(event, toolUpdate)
 +	if textDelta && !strings.Contains(block.Text, "</clawbench-ask-question") {
 +		return
 +	}
@@ -1993,7 +2904,14 @@ index 0000000000000000000000000000000000000000..dd87df98efa36d0716fe9dc750154068
 +	if isGroup && !groupTextCanBeTranslated(block.Text) {
 +		return
 +	}
++	e.enqueueQuestionTranslation(cfg, questions, isGroup)
++}
 +
++func allowsLiveQuestionTranslation(cfg model.TranslationSettings) bool {
++	return cfg.Enabled && cfg.ProviderID > 0 && cfg.Model != "" && slices.Contains(cfg.Scopes, model.TranslateScopeAskQuestions)
++}
++
++func (e *SessionExecutor) enqueueQuestionTranslation(cfg model.TranslationSettings, questions []model.TranslatedAskQuestion, isGroup bool) {
 +	live := e.questionTranslations
 +	var previous chan struct{}
 +	if live != nil {
@@ -2002,14 +2920,7 @@ index 0000000000000000000000000000000000000000..dd87df98efa36d0716fe9dc750154068
 +	if live == nil || live.providerID != cfg.ProviderID || live.model != cfg.Model {
 +		live = &liveQuestionTranslations{providerID: cfg.ProviderID, model: cfg.Model, seen: make(map[string]bool)}
 +	}
-+	var fresh []model.TranslatedAskQuestion
-+	for _, q := range questions {
-+		key := questionSourceKey(q)
-+		if !live.seen[key] && (q.Question != "" || len(q.Options) > 0) {
-+			fresh = append(fresh, q)
-+			live.seen[key] = true
-+		}
-+	}
++	fresh := live.unseenQuestions(questions)
 +	if len(fresh) == 0 {
 +		return
 +	}
@@ -2028,8 +2939,38 @@ index 0000000000000000000000000000000000000000..dd87df98efa36d0716fe9dc750154068
 +	}()
 +}
 +
++func (e *SessionExecutor) questionDeltaBlock(event ai.StreamEvent, toolUpdate bool) model.ContentBlock {
++	e.mu.Lock()
++	defer e.mu.Unlock()
++	if toolUpdate {
++		if block := e.findToolBlock(event.Tool.ID); block != nil {
++			return *block
++		}
++		return model.ContentBlock{}
++	}
++	for i := len(e.blocks) - 1; i >= 0; i-- {
++		block := e.blocks[i]
++		if block.ParentToolCallID == event.ParentToolCallID && block.Type == contentKeyText {
++			return block
++		}
++	}
++	return model.ContentBlock{}
++}
++
++func (live *liveQuestionTranslations) unseenQuestions(questions []model.TranslatedAskQuestion) []model.TranslatedAskQuestion {
++	var fresh []model.TranslatedAskQuestion
++	for _, question := range questions {
++		key := questionSourceKey(question)
++		if !live.seen[key] && (question.Question != "" || len(question.Options) > 0) {
++			fresh = append(fresh, question)
++			live.seen[key] = true
++		}
++	}
++	return fresh
++}
++
 +func (live *liveQuestionTranslations) translate(cfg model.TranslationSettings, msg *model.ChatMessage, fresh []model.TranslatedAskQuestion, isGroup bool) error {
-+	block := model.ContentBlock{Type: "tool_use", Name: "AskUserQuestion", Input: map[string]any{"questions": fresh}}
++	block := model.ContentBlock{Type: eventTypeToolUse, Name: "AskUserQuestion", Input: map[string]any{"questions": fresh}}
 +	items, apply := collectTranslationItems([]model.ContentBlock{block}, []string{model.TranslateScopeAskQuestions}, isGroup)
 +	if len(items) == 0 {
 +		return nil
@@ -2130,8 +3071,36 @@ index ac0cdf72d63ac2d6e4556229e07b3f6a391d4e96..b75854d4721b13607ca8920df98a0362
  		slog.Info("midturn: injection declined, message restored to the queue",
  			"session", sessionID, "queue_id", queueID, "reason", res.Reason)
  		return false, 0, nil
+diff --git a/internal/service/provider_config_dir_test.go b/internal/service/provider_config_dir_test.go
+index 6ea39df08943600d48b5e96d401f5542ea68e391..3739440975326bd70828fa991aba922476b763d0 100644
+--- a/internal/service/provider_config_dir_test.go
++++ b/internal/service/provider_config_dir_test.go
+@@ -13,6 +13,7 @@ import (
+ 
+ 	"clawbench/internal/model"
+ 	"clawbench/internal/service"
++	"clawbench/internal/testfs"
+ )
+ 
+ // setupConfigDirTest sandboxes the data dir (where per-agent config dirs live)
+@@ -243,6 +244,7 @@ func TestApplyProviderConfigDir_ClaudeNeedsNoModels(t *testing.T) {
+ // every agent loses its skills.
+ func TestEnsureProviderConfigDir_LinksUserDataExceptOwnedFile(t *testing.T) {
+ 	home := setupConfigDirTest(t)
++	testfs.RequireSymlinks(t, home)
+ 
+ 	userKimi := filepath.Join(home, ".kimi")
+ 	require.NoError(t, os.MkdirAll(filepath.Join(userKimi, "sessions"), 0o755))
+@@ -433,6 +435,7 @@ func TestReconcileProviderConfigDirs_ContinuesAfterOneFailure(t *testing.T) {
+ //     unknown backend and a silently misread config file.
+ func TestConfigDirFacts_ComeFromTheBackendRegistration(t *testing.T) {
+ 	home := setupConfigDirTest(t)
++	testfs.RequireSymlinks(t, home)
+ 
+ 	cases := []struct {
+ 		backend   string
 diff --git a/internal/service/providers.go b/internal/service/providers.go
-index 1ea367531dc9aad12b86684ffe33aaf7ad351786..cb00e35d32e14bbb0bd4fb82215997885c7b9b38 100644
+index 1ea367531dc9aad12b86684ffe33aaf7ad351786..a9a2bb4333f001d716d0793053799416a1900bcb 100644
 --- a/internal/service/providers.go
 +++ b/internal/service/providers.go
 @@ -55,6 +55,9 @@ var (
@@ -2144,27 +3113,54 @@ index 1ea367531dc9aad12b86684ffe33aaf7ad351786..cb00e35d32e14bbb0bd4fb8221599788
  	// ErrProviderInvalid is returned for malformed field values.
  	ErrProviderInvalid = errors.New("invalid provider")
  )
-@@ -233,6 +236,9 @@ func validateProviderUpdate(id int64, current, next model.Provider) error {
- 		if summaryUsesProvider(id) && next.Protocol != model.ProviderProtocolAnthropic && next.Protocol != model.ProviderProtocolOpenAI {
- 			return ErrProviderUsedBySummary
+@@ -230,8 +233,10 @@ func UpdateProvider(id int64, patch ProviderPatch) (*model.Provider, error) {
+ // to keep its branch count in budget.
+ func validateProviderUpdate(id int64, current, next model.Provider) error {
+ 	if next.Protocol != current.Protocol {
+-		if summaryUsesProvider(id) && next.Protocol != model.ProviderProtocolAnthropic && next.Protocol != model.ProviderProtocolOpenAI {
+-			return ErrProviderUsedBySummary
++		if next.Protocol != model.ProviderProtocolAnthropic && next.Protocol != model.ProviderProtocolOpenAI {
++			if err := sharedProviderBindingError(id); err != nil {
++				return err
++			}
  		}
-+		if translationUsesProvider(id) && next.Protocol != model.ProviderProtocolAnthropic && next.Protocol != model.ProviderProtocolOpenAI {
-+			return ErrProviderUsedByTranslation
-+		}
  		incompatible, err := agentsIncompatibleWithProvider(id, next)
  		if err != nil {
- 			return err
-@@ -248,6 +254,9 @@ func validateProviderUpdate(id int64, current, next model.Provider) error {
- 	if next.BaseURL == "" && summaryUsesProvider(id) {
- 		return ErrProviderUsedBySummary
+@@ -241,12 +246,10 @@ func validateProviderUpdate(id int64, current, next model.Provider) error {
+ 			return &ProviderProtocolConflictError{AgentNames: incompatible}
+ 		}
  	}
-+	if next.BaseURL == "" && translationUsesProvider(id) {
-+		return ErrProviderUsedByTranslation
-+	}
+-	// Clearing the endpoint has the same effect as switching to a protocol the
+-	// summarizer cannot speak: the binding still looks configured while every
+-	// summary call has nowhere to go. Refuse it while the summary model uses
+-	// this provider (the handler-level PATCH check only covers the bind step).
+-	if next.BaseURL == "" && summaryUsesProvider(id) {
+-		return ErrProviderUsedBySummary
++	if next.BaseURL == "" {
++		if err := sharedProviderBindingError(id); err != nil {
++			return err
++		}
+ 	}
  	// A config-directory backend resolves model ids against the list the file
  	// declares, so emptying the list breaks every agent bound to it — the same
- 	// failure the bind-time check prevents, reached by editing the provider
-@@ -381,6 +390,9 @@ func DeleteProvider(id int64) error {
+@@ -266,6 +269,16 @@ func validateProviderUpdate(id int64, current, next model.Provider) error {
+ 	return nil
+ }
+ 
++func sharedProviderBindingError(id int64) error {
++	if summaryUsesProvider(id) {
++		return ErrProviderUsedBySummary
++	}
++	if translationUsesProvider(id) {
++		return ErrProviderUsedByTranslation
++	}
++	return nil
++}
++
+ // ProviderModelsConflictError reports agents that would break if a provider's
+ // model list were emptied.
+ type ProviderModelsConflictError struct {
+@@ -381,6 +394,9 @@ func DeleteProvider(id int64) error {
  	if summaryUsesProvider(id) {
  		return ErrProviderUsedBySummary
  	}
@@ -2174,7 +3170,7 @@ index 1ea367531dc9aad12b86684ffe33aaf7ad351786..cb00e35d32e14bbb0bd4fb8221599788
  	res, err := store.WriteExec("DELETE FROM providers WHERE id = ?", id)
  	if err != nil {
  		return fmt.Errorf("delete provider: %w", err)
-@@ -626,6 +638,11 @@ func summaryUsesProvider(id int64) bool {
+@@ -626,6 +642,11 @@ func summaryUsesProvider(id int64) bool {
  	return pid != nil && *pid == id
  }
  
@@ -2352,7 +3348,7 @@ index fad775ea63044ece3bb17201dde48d49c2722327..997e19371a11936988cfed44cc9bd157
  	// Bound the replayed history just before this turn's own user row. Launchers
  	// that materialized the row pass its id; the rest (restart resume, reaper)
 diff --git a/internal/service/session_executor.go b/internal/service/session_executor.go
-index 38b4d7eab91d2be9c86f86e4e0f201f32935dfbc..5dbace1ac1aff2db6678f0d04c14ba3c3a817a3b 100644
+index 38b4d7eab91d2be9c86f86e4e0f201f32935dfbc..94977f3606f672d1a189a7683b0e087c13f087d3 100644
 --- a/internal/service/session_executor.go
 +++ b/internal/service/session_executor.go
 @@ -301,9 +301,10 @@ type SessionExecutor struct {
@@ -2377,6 +3373,15 @@ index 38b4d7eab91d2be9c86f86e4e0f201f32935dfbc..5dbace1ac1aff2db6678f0d04c14ba3c
  
  	// metadata capture
  	//
+@@ -1073,7 +1075,7 @@ func (e *SessionExecutor) persistToolCalls(blocks []model.ContentBlock) {
+ 	}
+ 	for i := range blocks {
+ 		b := &blocks[i]
+-		if b.Type != "tool_use" || b.ID == "" {
++		if b.Type != eventTypeToolUse || b.ID == "" {
+ 			continue
+ 		}
+ 		inputJSON, _ := json.Marshal(b.Input)
 @@ -1554,6 +1556,11 @@ func (e *SessionExecutor) splitAtSteerBoundaryLocked(queueID string) bool {
  		return false
  	}
@@ -2389,24 +3394,144 @@ index 38b4d7eab91d2be9c86f86e4e0f201f32935dfbc..5dbace1ac1aff2db6678f0d04c14ba3c
  	// Open the "after" half: a fresh streaming assistant row. Its id is higher
  	// than the injected question's (the question was materialized into
  	// chat_history at injection time), so it lands directly below that question
-@@ -2144,6 +2151,11 @@ func (e *SessionExecutor) Finalize(result RunResult, eventCh <-chan ai.StreamEve
+@@ -2144,6 +2151,8 @@ func (e *SessionExecutor) Finalize(result RunResult, eventCh <-chan ai.StreamEve
  			slog.String("err", err.Error()))
  	}
  
-+	// Member turns still get their own translation when group summarization is deferred.
-+	if msgID > 0 && result.CancelReason != cancelReasonUser {
-+		triggerMessageTranslation(msgID, blocks, e.cfg.ProjectPath, e.timelineSID(), e.questionTranslations)
-+	}
++	e.translateFinalizedReply(msgID, blocks, result.CancelReason)
 +
  	// Trigger summarization for all assistant messages in this session that
  	// don't yet have a summary. SetSessionRunning(false) uses skipEvent=true
  	// (the caller emits its own terminal event), so triggerChatSummarization
+@@ -2202,3 +2211,10 @@ func (e *SessionExecutor) Finalize(result RunResult, eventCh <-chan ai.StreamEve
+ 
+ 	return result
+ }
++
++func (e *SessionExecutor) translateFinalizedReply(msgID int64, blocks []model.ContentBlock, cancelReason string) {
++	// Member turns still get their own translation when group summarization is deferred.
++	if msgID > 0 && cancelReason != cancelReasonUser {
++		triggerMessageTranslation(msgID, blocks, e.cfg.ProjectPath, e.timelineSID(), e.questionTranslations)
++	}
++}
+diff --git a/internal/service/skills_prompt_test.go b/internal/service/skills_prompt_test.go
+index 8aa7474bfd1aad286f12e21892cc9694ef4b3a73..4ba12c71a9af8eaa578140a11368d340028f81c5 100644
+--- a/internal/service/skills_prompt_test.go
++++ b/internal/service/skills_prompt_test.go
+@@ -36,7 +36,9 @@ func setupSkillInjection(t *testing.T) (agentID string) {
+ 	// Isolate the home directory: the registry always scans the shared
+ 	// ~/.agents/skills, so without this the test would see the developer's own
+ 	// installed skills.
+-	t.Setenv("HOME", t.TempDir())
++	profileDir := t.TempDir()
++	t.Setenv("HOME", profileDir)
++	t.Setenv("USERPROFILE", profileDir)
+ 	model.ConfigInstance = model.Config{
+ 		Skills: model.SkillsConfig{Enabled: true, Dirs: []string{filepath.Join(root, "user")}},
+ 	}
+@@ -123,10 +125,12 @@ func TestAppendSkillsSection_ProjectSkillsOffByDefault(t *testing.T) {
+ 
+ func TestAppendSkillsSection_NoSkillsLeavesPromptUnchanged(t *testing.T) {
+ 	origCfg := model.ConfigInstance
++	origDataDir := model.DataDir
+ 	origSpecs := model.GetBackendRegistry()
+ 	origAgents := model.GetAgentList()
+ 	t.Cleanup(func() {
+ 		model.ConfigInstance = origCfg
++		model.DataDir = origDataDir
+ 		model.BackendRegistry = origSpecs
+ 		model.ReplaceAgents(nil, origAgents)
+ 		skill.ResetForTest()
+@@ -136,7 +140,9 @@ func TestAppendSkillsSection_NoSkillsLeavesPromptUnchanged(t *testing.T) {
+ 	// Isolate the home directory: the registry always scans the shared
+ 	// ~/.agents/skills, so without this the test would see the developer's own
+ 	// installed skills and the prompt would not stay unchanged.
+-	t.Setenv("HOME", t.TempDir())
++	profileDir := t.TempDir()
++	t.Setenv("HOME", profileDir)
++	t.Setenv("USERPROFILE", profileDir)
+ 	model.ConfigInstance = model.Config{Skills: model.SkillsConfig{Enabled: true, Dirs: []string{filepath.Join(model.DataDir, "user")}}}
+ 	model.GetBackendRegistry()
+ 	model.BackendRegistry = []model.BackendSpec{
+diff --git a/internal/service/summary_cards.go b/internal/service/summary_cards.go
+index f4ec6024312861fc09f529840dc81d4d14f11d2d..95f8dc5d1fbd4868cae4ab42d7a3eaf1bee59d85 100644
+--- a/internal/service/summary_cards.go
++++ b/internal/service/summary_cards.go
+@@ -41,7 +41,7 @@ func extractSummaryCards(blocks []model.ContentBlock) *model.SummaryCards {
+ 			continue
+ 		}
+ 		switch b.Type {
+-		case "tool_use":
++		case eventTypeToolUse:
+ 			if isSummaryCardTool(b.Name) {
+ 				// Done is forced TRUE, never copied from the block. An
+ 				// AskUserQuestion is a request for input: it produces no
+diff --git a/internal/service/task_script_windows.go b/internal/service/task_script_windows.go
+index 186b95147bbfd707cb57c83b406b837e36b3688c..c82fe1d57d198ed4ce073ec8ca999aaf951e127e 100644
+--- a/internal/service/task_script_windows.go
++++ b/internal/service/task_script_windows.go
+@@ -3,6 +3,7 @@
+ package service
+ 
+ import (
++	"context"
+ 	"os"
+ 	"os/exec"
+ 	"strconv"
+@@ -15,7 +16,7 @@ import (
+ func killTaskScriptProcessGroup(proc *os.Process) {
+ 	if proc.Pid > 0 {
+ 		// taskkill /T: kill the process and all children; /F: force.
+-		_ = exec.Command("taskkill", "/PID", strconv.Itoa(proc.Pid), "/T", "/F").Run()
++		_ = exec.CommandContext(context.Background(), "taskkill", "/PID", strconv.Itoa(proc.Pid), "/T", "/F").Run()
+ 	}
+ 	_ = proc.Kill()
+ }
+diff --git a/internal/service/terminal_history_test.go b/internal/service/terminal_history_test.go
+index 94b99a06f9915604cb4278f481bd1eaaab8b80c6..553f03c8ac8f65d658afc1db0afe7daa76bc0cfa 100644
+--- a/internal/service/terminal_history_test.go
++++ b/internal/service/terminal_history_test.go
+@@ -88,14 +88,16 @@ func TestRecordTerminalCommand_ProjectScope(t *testing.T) {
+ 	projectA := t.TempDir()
+ 	projectB := t.TempDir()
+ 
+-	_, err := RecordTerminalCommand("make deploy", projectA)
++	ok, err := RecordTerminalCommand("cd src", projectA)
+ 	require.NoError(t, err)
+-	_, err = RecordTerminalCommand("git status", "")
++	require.True(t, ok)
++	ok, err = RecordTerminalCommand("git status", "")
+ 	require.NoError(t, err)
++	require.True(t, ok)
+ 
+ 	inA, err := ListTerminalCommands(projectA, "", 10)
+ 	require.NoError(t, err)
+-	assert.Len(t, inA, 2, "project A sees its own command plus the global one")
++	require.Len(t, inA, 2, "project A sees its own command plus the global one")
+ 
+ 	inB, err := ListTerminalCommands(projectB, "", 10)
+ 	require.NoError(t, err)
+@@ -134,10 +136,12 @@ func TestListTerminalCommands_SearchAppliesToGlobalRows(t *testing.T) {
+ 	// A global row plus a project row: the search must filter BOTH branches of
+ 	// the "global OR project" scope, which is why that group is parenthesised.
+ 	projectA := t.TempDir()
+-	_, err := RecordTerminalCommand("make deploy", projectA)
++	ok, err := RecordTerminalCommand("cd src", projectA)
+ 	require.NoError(t, err)
+-	_, err = RecordTerminalCommand("git status", "")
++	require.True(t, ok)
++	ok, err = RecordTerminalCommand("git status", "")
+ 	require.NoError(t, err)
++	require.True(t, ok)
+ 
+ 	got, err := ListTerminalCommands(projectA, "git", 10)
+ 	require.NoError(t, err)
 diff --git a/internal/service/translation.go b/internal/service/translation.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf4139d31d
+index 0000000000000000000000000000000000000000..eb8377c2b9fef87a49b2d40a9a236306c8ffd196
 --- /dev/null
 +++ b/internal/service/translation.go
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,480 @@
 +package service
 +
 +import (
@@ -2496,22 +3621,12 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +		return nil, ErrTranslationModelNotConfigured
 +	}
 +
-+	cfgKey := translationConfigKey(cfg)
-+	flight := &translationFlight{done: make(chan struct{}), cfgKey: cfgKey}
-+	for {
-+		active, loaded := translationInFlight.LoadOrStore(msg.ID, flight)
-+		if !loaded {
-+			break
-+		}
-+		ongoing := active.(*translationFlight)
-+		select {
-+		case <-ongoing.done:
-+			if !force || ongoing.cfgKey == cfgKey {
-+				return ongoing.translation, ongoing.err
-+			}
-+		case <-ctx.Done():
-+			return nil, ctx.Err()
-+		}
++	flight, owner, err := acquireTranslationFlight(ctx, msg.ID, translationConfigKey(cfg), force)
++	if err != nil {
++		return nil, err
++	}
++	if !owner {
++		return flight.translation, flight.err
 +	}
 +	defer func() {
 +		flight.translation, flight.err = translation, err
@@ -2519,15 +3634,19 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +		close(flight.done)
 +	}()
 +
++	return translateAndStoreMessage(ctx, cfg, msg, force, preview, translator)
++}
++
++func translateAndStoreMessage(ctx context.Context, cfg model.TranslationSettings, msg *model.ChatMessage, force bool, preview []model.PreviewQuestion, translator summarize.Summarizer) (*model.MessageTranslation, error) {
 +	if !force {
 +		var raw string
-+		err := store.ReadDB().QueryRowContext(ctx, "SELECT payload FROM message_translations WHERE message_id = ?", msg.ID).Scan(&raw)
-+		if err == nil {
++		readErr := store.ReadDB().QueryRowContext(ctx, "SELECT payload FROM message_translations WHERE message_id = ?", msg.ID).Scan(&raw)
++		if readErr == nil {
 +			if tr := decodeMessageTranslation(msg.ID, raw); tr != nil && len(tr.PreviewQuestions) == 0 {
 +				return tr, nil
 +			}
-+		} else if !errors.Is(err, sql.ErrNoRows) {
-+			return nil, err
++		} else if !errors.Is(readErr, sql.ErrNoRows) {
++			return nil, readErr
 +		}
 +	}
 +
@@ -2539,11 +3658,7 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +	items, apply := collectTranslationItems(blocks, cfg.Scopes, isGroup)
 +	if len(items) == 0 {
 +		if force || (msg.Translation != nil && len(msg.Translation.PreviewQuestions) > 0) {
-+			if res, delErr := store.WriteExecContext(ctx, "DELETE FROM message_translations WHERE message_id = ?", msg.ID); delErr == nil {
-+				if n, _ := res.RowsAffected(); n > 0 {
-+					broadcastTranslationUpdate(msg, nil)
-+				}
-+			}
++			clearMessageTranslation(ctx, msg)
 +		}
 +		return nil, nil
 +	}
@@ -2554,9 +3669,17 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +	}
 +	maps.Copy(translated, cached)
 +	tr := apply(translated)
++	if err := persistMessageTranslation(ctx, msg, tr); err != nil {
++		return nil, err
++	}
++	broadcastTranslationUpdate(msg, tr)
++	return tr, nil
++}
++
++func persistMessageTranslation(ctx context.Context, msg *model.ChatMessage, tr *model.MessageTranslation) error {
 +	payload, err := json.Marshal(tr)
 +	if err != nil {
-+		return nil, err
++		return err
 +	}
 +	// Bind the write to the original row so a concurrent rewind, delete or edit cannot leave a stale translation.
 +	result, err := store.WriteExecContext(ctx, `
@@ -2566,13 +3689,44 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +			target_lang = excluded.target_lang, updated_at = CURRENT_TIMESTAMP`,
 +		string(payload), strings.Join(tr.Scopes, ","), tr.TargetLang, msg.ID, msg.Content)
 +	if err != nil {
-+		return nil, err
++		return err
 +	}
-+	if n, err := result.RowsAffected(); err != nil || n == 0 {
-+		return nil, fmt.Errorf("message changed while translating (id %d)", msg.ID)
++	if n, countErr := result.RowsAffected(); countErr != nil || n == 0 {
++		return fmt.Errorf("message changed while translating (id %d)", msg.ID)
 +	}
-+	broadcastTranslationUpdate(msg, tr)
-+	return tr, nil
++	return nil
++}
++
++func clearMessageTranslation(ctx context.Context, msg *model.ChatMessage) {
++	res, err := store.WriteExecContext(ctx, "DELETE FROM message_translations WHERE message_id = ?", msg.ID)
++	if err != nil {
++		return
++	}
++	if n, _ := res.RowsAffected(); n > 0 {
++		broadcastTranslationUpdate(msg, nil)
++	}
++}
++
++func acquireTranslationFlight(ctx context.Context, messageID int64, cfgKey string, force bool) (*translationFlight, bool, error) {
++	flight := &translationFlight{done: make(chan struct{}), cfgKey: cfgKey}
++	for {
++		active, loaded := translationInFlight.LoadOrStore(messageID, flight)
++		if !loaded {
++			return flight, true, nil
++		}
++		ongoing, ok := active.(*translationFlight)
++		if !ok {
++			return nil, false, errors.New("unexpected in-flight translation entry")
++		}
++		select {
++		case <-ongoing.done:
++			if !force || ongoing.cfgKey == cfgKey {
++				return ongoing, false, nil
++			}
++		case <-ctx.Done():
++			return nil, false, ctx.Err()
++		}
++	}
 +}
 +
 +func translationMessageBlocks(content string) ([]model.ContentBlock, error) {
@@ -2587,7 +3741,7 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +		err := json.Unmarshal([]byte(trimmed), &blocks)
 +		return blocks, err
 +	}
-+	return []model.ContentBlock{{Type: "text", Text: content}}, nil
++	return []model.ContentBlock{{Type: contentKeyText, Text: content}}, nil
 +}
 +
 +func broadcastTranslationUpdate(msg *model.ChatMessage, tr *model.MessageTranslation) {
@@ -2627,7 +3781,7 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +		slog.Warn("failed to read chat message translations", "err", err)
 +		return
 +	}
-+	defer rows.Close()
++	defer func() { _ = rows.Close() }()
 +	for rows.Next() {
 +		var id int64
 +		var payload string
@@ -2645,7 +3799,7 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +func lastTranslationWorkTool(blocks []model.ContentBlock) int {
 +	for i := len(blocks) - 1; i >= 0; i-- {
 +		b := blocks[i]
-+		if b.Type == "tool_use" && !strings.EqualFold(b.Name, "AskUserQuestion") && !strings.EqualFold(b.Name, "PermissionApproval") {
++		if b.Type == eventTypeToolUse && !strings.EqualFold(b.Name, "AskUserQuestion") && !strings.EqualFold(b.Name, "PermissionApproval") {
 +			return i
 +		}
 +	}
@@ -2668,24 +3822,10 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +	}
 +	for i, b := range blocks {
 +		key := strconv.Itoa(i)
-+		var ask []model.TranslatedAskQuestion
-+		switch {
-+		case b.Type == "text":
-+			if isGroup && !groupTextCanBeTranslated(b.Text) {
-+				continue
-+			}
-+			matches := askquestion.Extract(b.Text)
-+			if (process && i < lastWorkTool) || (result && i > lastWorkTool) {
-+				add(key, askquestion.Strip(b.Text, matches))
-+				if _, ok := items[key]; ok {
-+					textBlocks[key] = i
-+				}
-+			}
-+			if questions {
-+				ask = translationQuestions(askquestion.ToInputMap(askquestion.AllItems(matches)))
-+			}
-+		case questions && b.Type == "tool_use" && strings.EqualFold(b.Name, "AskUserQuestion"):
-+			ask = translationQuestions(b.Input)
++		textWanted := (process && i < lastWorkTool) || (result && i > lastWorkTool)
++		ask := collectBlockTranslation(b, key, textWanted, questions, isGroup, add)
++		if _, ok := items[key]; ok {
++			textBlocks[key] = i
 +		}
 +		before := len(items)
 +		for qi, q := range ask {
@@ -2697,47 +3837,80 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +	}
 +
 +	return items, func(values map[string]string) *model.MessageTranslation {
-+		tr := &model.MessageTranslation{TargetLang: "zh", Scopes: append([]string(nil), scopes...)}
-+		conclusion := summarize.ConclusionBlockIndex(blocks)
-+		hasResult := false
-+		for key, index := range textBlocks {
-+			if value := values[key]; value != "" {
-+				if tr.Blocks == nil {
-+					tr.Blocks = make(map[string]string)
-+				}
-+				tr.Blocks[key] = value
-+				hasResult = hasResult || index > lastWorkTool
-+			}
-+		}
-+		if hasResult && conclusion > lastWorkTool {
-+			text := tr.Blocks[strconv.Itoa(conclusion)]
-+			if text == "" {
-+				text = askquestion.Strip(blocks[conclusion].Text, askquestion.Extract(blocks[conclusion].Text))
-+			}
-+			tr.Summary = applyProtocolPolicy(isGroup, text)
-+		}
-+		if len(askBlocks) > 0 {
-+			tr.AskQuestions = make(map[string][]model.TranslatedAskQuestion, len(askBlocks))
-+		}
-+		for key, originals := range askBlocks {
-+			list := make([]model.TranslatedAskQuestion, len(originals))
-+			for qi, q := range originals {
-+				prefix := questionTranslationKey(key, qi)
-+				list[qi] = model.TranslatedAskQuestion{
-+					Header: values[prefix+".header"], Question: values[prefix+".question"],
-+					Options: make([]model.TranslatedAskQuestionOption, len(q.Options)),
-+				}
-+				for oi := range q.Options {
-+					option := prefix + "." + strconv.Itoa(oi)
-+					list[qi].Options[oi] = model.TranslatedAskQuestionOption{
-+						Label: values[option+".label"], Description: values[option+".description"],
-+					}
-+				}
-+			}
-+			tr.AskQuestions[key] = list
-+		}
++		tr := translatedTextBlocks(blocks, scopes, isGroup, lastWorkTool, textBlocks, values)
++		tr.AskQuestions = translatedAskBlocks(askBlocks, values)
 +		return tr
 +	}
++}
++
++func collectBlockTranslation(block model.ContentBlock, key string, textWanted, questions, isGroup bool, add func(string, string)) []model.TranslatedAskQuestion {
++	switch {
++	case block.Type == contentKeyText:
++		if isGroup && !groupTextCanBeTranslated(block.Text) {
++			return nil
++		}
++		matches := askquestion.Extract(block.Text)
++		if textWanted {
++			add(key, askquestion.Strip(block.Text, matches))
++		}
++		if questions {
++			return translationQuestions(askquestion.ToInputMap(askquestion.AllItems(matches)))
++		}
++	case questions && block.Type == eventTypeToolUse && strings.EqualFold(block.Name, "AskUserQuestion"):
++		return translationQuestions(block.Input)
++	}
++	return nil
++}
++
++func translatedAskBlocks(askBlocks map[string][]model.TranslatedAskQuestion, values map[string]string) map[string][]model.TranslatedAskQuestion {
++	if len(askBlocks) == 0 {
++		return nil
++	}
++	translated := make(map[string][]model.TranslatedAskQuestion, len(askBlocks))
++	for key, originals := range askBlocks {
++		translated[key] = translatedQuestions(key, originals, values)
++	}
++	return translated
++}
++
++func translatedTextBlocks(blocks []model.ContentBlock, scopes []string, isGroup bool, lastWorkTool int, textBlocks map[string]int, values map[string]string) *model.MessageTranslation {
++	tr := &model.MessageTranslation{TargetLang: "zh", Scopes: append([]string(nil), scopes...)}
++	hasResult := false
++	for key, index := range textBlocks {
++		if value := values[key]; value != "" {
++			if tr.Blocks == nil {
++				tr.Blocks = make(map[string]string)
++			}
++			tr.Blocks[key] = value
++			hasResult = hasResult || index > lastWorkTool
++		}
++	}
++	if conclusion := summarize.ConclusionBlockIndex(blocks); hasResult && conclusion > lastWorkTool {
++		text := tr.Blocks[strconv.Itoa(conclusion)]
++		if text == "" {
++			text = askquestion.Strip(blocks[conclusion].Text, askquestion.Extract(blocks[conclusion].Text))
++		}
++		tr.Summary = applyProtocolPolicy(isGroup, text)
++	}
++	return tr
++}
++
++func translatedQuestions(key string, originals []model.TranslatedAskQuestion, values map[string]string) []model.TranslatedAskQuestion {
++	list := make([]model.TranslatedAskQuestion, len(originals))
++	for qi, q := range originals {
++		prefix := questionTranslationKey(key, qi)
++		list[qi] = model.TranslatedAskQuestion{
++			Header: values[prefix+".header"], Question: values[prefix+".question"],
++			Options: make([]model.TranslatedAskQuestionOption, len(q.Options)),
++		}
++		for oi := range q.Options {
++			option := prefix + "." + strconv.Itoa(oi)
++			list[qi].Options[oi] = model.TranslatedAskQuestionOption{
++				Label: values[option+".label"], Description: values[option+".description"],
++			}
++		}
++	}
++	return list
 +}
 +
 +func questionTranslationKey(block string, question int) string {
@@ -2779,7 +3952,11 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +	for _, re := range translationNonProse {
 +		text = re.ReplaceAllString(text, " ")
 +	}
-+	han, otherLetters := false, 0
++	han, otherLetters := translationScripts(text)
++	return otherLetters >= 2 || hasLatinProse(text, han)
++}
++
++func translationScripts(text string) (han bool, otherLetters int) {
 +	for _, r := range text {
 +		if unicode.Is(unicode.Han, r) {
 +			han = true
@@ -2787,9 +3964,10 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +			otherLetters++
 +		}
 +	}
-+	if otherLetters >= 2 {
-+		return true
-+	}
++	return han, otherLetters
++}
++
++func hasLatinProse(text string, han bool) bool {
 +	words, run, end := 0, 0, 0
 +	for _, position := range translationLatinWord.FindAllStringIndex(text, -1) {
 +		if strings.TrimSpace(text[end:position[0]]) != "" {
@@ -2797,38 +3975,46 @@ index 0000000000000000000000000000000000000000..96442b0f61be4ac88e2cc1ba79bde5bf
 +		}
 +		end = position[1]
 +		token := text[position[0]:end]
-+		lower, upper := false, false
-+		letters := 0
-+		for i, r := range token {
-+			if unicode.IsMark(r) {
-+				continue
-+			}
-+			if !unicode.Is(unicode.Latin, r) && r != '\'' {
-+				letters = 0
-+				break
-+			}
-+			if r != '\'' {
-+				letters++
-+			}
-+			lower = lower || unicode.IsLower(r)
-+			upper = upper || i > 0 && unicode.IsUpper(r)
-+		}
-+		if letters == 0 || (lower && upper) || (han && !lower && letters <= 4) {
++		letters, lower, mixed := latinProseWord(token)
++		if letters == 0 || mixed || (han && !lower && letters <= 4) {
 +			run = 0
 +			continue
 +		}
 +		words++
 +		run++
 +		sentenceEnd := end < len(text) && strings.ContainsRune(".!?", rune(text[end]))
-+		if (han && (run >= 3 || run == 2 && sentenceEnd)) || (!han && (words >= 2 || lower && letters >= 3)) {
++		if enoughLatinProse(han, sentenceEnd, lower, run, words, letters) {
 +			return true
 +		}
 +	}
 +	return han && words >= 6
 +}
++
++func enoughLatinProse(han, sentenceEnd, lower bool, run, words, letters int) bool {
++	if han {
++		return run >= 3 || (run == 2 && sentenceEnd)
++	}
++	return words >= 2 || (lower && letters >= 3)
++}
++
++func latinProseWord(token string) (letters int, lower, mixed bool) {
++	innerUpper := false
++	for i, r := range token {
++		if r == '\'' || unicode.IsMark(r) {
++			continue
++		}
++		if !unicode.Is(unicode.Latin, r) {
++			return 0, false, false
++		}
++		letters++
++		lower = lower || unicode.IsLower(r)
++		innerUpper = innerUpper || i > 0 && unicode.IsUpper(r)
++	}
++	return letters, lower, lower && innerUpper
++}
 diff --git a/internal/service/translation_test.go b/internal/service/translation_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..b38f9c4f5645d7933d81b80533b6098bb6e9e981
+index 0000000000000000000000000000000000000000..b7a2144efab26f02429af8eacf4ba0616c0c7f27
 --- /dev/null
 +++ b/internal/service/translation_test.go
 @@ -0,0 +1,342 @@
@@ -2934,11 +4120,11 @@ index 0000000000000000000000000000000000000000..b38f9c4f5645d7933d81b80533b6098b
 +		{Type: "text", Text: "A short intro."},
 +		{Type: "text", Text: "The longest block is the reading summary."},
 +		{Type: "thinking", Text: "Do not translate any of this thinking."},
++		{Type: "tool_use", Name: "PermissionApproval"},
 +	}
-+	items, apply := collectTranslationItems(blocks, []string{"result", "process"}, false)
++	items, apply := collectTranslationItems(blocks[:3], []string{"result", "process"}, false)
 +	assert.Len(t, items, 2)
 +	assert.Equal(t, "摘要", apply(map[string]string{"0": "开场白", "1": "摘要"}).Summary)
-+	blocks = append(blocks, model.ContentBlock{Type: "tool_use", Name: "PermissionApproval"})
 +	items, apply = collectTranslationItems(blocks, []string{"result"}, false)
 +	assert.Len(t, items, 2)
 +	assert.Equal(t, "摘要", apply(map[string]string{"0": "开场白", "1": "摘要"}).Summary)
@@ -3174,6 +4360,54 @@ index 0000000000000000000000000000000000000000..b38f9c4f5645d7933d81b80533b6098b
 +	assert.EqualValues(t, 1, optionCalls.Load(), "Finalize must reuse the early option translation")
 +	assert.EqualValues(t, 3, requests.Load())
 +}
+diff --git a/internal/service/upload_cleanup_test.go b/internal/service/upload_cleanup_test.go
+index dc88ed0fc7fe03fc43f340007a220c43cc967c71..c262fea6a7bfa029237f56a82bd0fb62968d07b6 100644
+--- a/internal/service/upload_cleanup_test.go
++++ b/internal/service/upload_cleanup_test.go
+@@ -8,6 +8,8 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"clawbench/internal/testfs"
++
+ 	"clawbench/internal/model"
+ 	"clawbench/internal/store"
+ 
+@@ -539,7 +541,7 @@ func TestCleanupProjectUploads_SkipsSymlinks(t *testing.T) {
+ 	uploads := filepath.Join(dir, ".clawbench", "uploads")
+ 	require.NoError(t, os.MkdirAll(uploads, 0o755))
+ 	link := filepath.Join(uploads, "link.png")
+-	require.NoError(t, os.Symlink(target, link))
++	testfs.Symlink(t, target, link)
+ 	old := time.Now().AddDate(0, 0, -90)
+ 	require.NoError(t, os.Chtimes(link, old, old))
+ 
+diff --git a/internal/startup/migrate_test.go b/internal/startup/migrate_test.go
+index 22fb1be881a9e23589a67229faa196e869004199..1cd913d14281aec628767c3cadf9fbcc1e5f8382 100644
+--- a/internal/startup/migrate_test.go
++++ b/internal/startup/migrate_test.go
+@@ -5,6 +5,8 @@ import (
+ 	"path/filepath"
+ 	"testing"
+ 
++	"clawbench/internal/testfs"
++
+ 	"github.com/stretchr/testify/assert"
+ 	"github.com/stretchr/testify/require"
+ )
+@@ -40,10 +42,10 @@ func TestCheckLegacyLayout_OldNewSameViaSymlink(t *testing.T) {
+ 	binDir := t.TempDir()
+ 	realData := t.TempDir()
+ 	dataDir := filepath.Join(binDir, "data")
+-	require.NoError(t, os.Symlink(realData, dataDir))
++	testfs.Symlink(t, realData, dataDir)
+ 	// binDir/.clawbench symlinked to the same real directory
+ 	oldDataDir := filepath.Join(binDir, ".clawbench")
+-	require.NoError(t, os.Symlink(realData, oldDataDir))
++	testfs.Symlink(t, realData, oldDataDir)
+ 
+ 	CheckLegacyLayout(binDir, dataDir)
+ }
 diff --git a/internal/summarize/anthropic.go b/internal/summarize/anthropic.go
 index b23940d61d333feb6294da1d249a95a4aee99c1e..f69eb1558289e17f5eda435c278f5c682ce612f6 100644
 --- a/internal/summarize/anthropic.go
@@ -3244,14 +4478,14 @@ index f05cedb7e1eeeeda8ab91377bdbfc6bd19f64f13..6a3f90b48761ce29c226d574611e4a40
  	return NewOpenAI(baseURL, key, cfg.Model)
  }
 diff --git a/internal/summarize/task.go b/internal/summarize/task.go
-index 69aecaeb0cd2760e42c1b79340378d1a57d09558..872b12633760728c4cae2f7ad5ce4f310663791a 100644
+index 69aecaeb0cd2760e42c1b79340378d1a57d09558..ad6534ebb6032b482e1cdeb3bfede72a113d1795 100644
 --- a/internal/summarize/task.go
 +++ b/internal/summarize/task.go
 @@ -95,6 +95,14 @@ func ExtractTextFromBlocks(blocks []model.ContentBlock) string {
  // truncated ordinary single-chat replies that merely DISCUSS the tag syntax
  // (an unclosed literal `<clawbench-mention` in prose dropped the whole tail).
  func ExtractLastAnswerFromBlocks(blocks []model.ContentBlock) string {
-+	if i := ConclusionBlockIndex(blocks); i >= 0 {
++	if i := ConclusionBlockIndex(blocks); i >= 0 && i < len(blocks) {
 +		return blocks[i].Text
 +	}
 +	return ""
@@ -3300,10 +4534,10 @@ index 69aecaeb0cd2760e42c1b79340378d1a57d09558..872b12633760728c4cae2f7ad5ce4f31
  }
 diff --git a/internal/summarize/translate.go b/internal/summarize/translate.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..66eb7658b2c5ee76d88f3bf8c54ae38160e66083
+index 0000000000000000000000000000000000000000..05f394d6c84d590ad5598c4af15139d2de7b43dc
 --- /dev/null
 +++ b/internal/summarize/translate.go
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,85 @@
 +package summarize
 +
 +import (
@@ -3336,15 +4570,8 @@ index 0000000000000000000000000000000000000000..66eb7658b2c5ee76d88f3bf8c54ae381
 +		if err != nil {
 +			return err
 +		}
-+		response = strings.TrimSpace(response)
-+		if strings.HasPrefix(response, "```") && strings.HasSuffix(response, "```") {
-+			if fence, body, ok := strings.Cut(response, "\n"); ok &&
-+				(strings.TrimSpace(fence) == "```" || strings.EqualFold(strings.TrimSpace(fence), "```json")) {
-+				response = strings.TrimSuffix(body, "```")
-+			}
-+		}
 +		var result map[string]string
-+		if err := json.Unmarshal([]byte(response), &result); err != nil {
++		if err := json.Unmarshal([]byte(translationJSON(response)), &result); err != nil {
 +			return fmt.Errorf("invalid translation JSON: %w", err)
 +		}
 +		if len(result) != len(batch) {
@@ -3382,6 +4609,19 @@ index 0000000000000000000000000000000000000000..66eb7658b2c5ee76d88f3bf8c54ae381
 +		}
 +	}
 +	return translated, nil
++}
++
++func translationJSON(response string) string {
++	response = strings.TrimSpace(response)
++	if !strings.HasPrefix(response, "```") || !strings.HasSuffix(response, "```") {
++		return response
++	}
++	fence, body, ok := strings.Cut(response, "\n")
++	fence = strings.TrimSpace(fence)
++	if ok && (fence == "```" || strings.EqualFold(fence, "```json")) {
++		return strings.TrimSuffix(body, "```")
++	}
++	return response
 +}
 diff --git a/internal/summarize/translate_test.go b/internal/summarize/translate_test.go
 new file mode 100644
@@ -3480,6 +4720,59 @@ index 0000000000000000000000000000000000000000..05a44a34ac18794d5667e8b47aecd119
 +	require.NoError(t, err)
 +	assert.Empty(t, empty)
 +}
+diff --git a/internal/terminal/shell_windows.go b/internal/terminal/shell_windows.go
+index 1bbcdfcc3d78ea609b4752dc6b88f98df616daf2..117d59c5cde4ada37a8c1e0232db92105b5dd84f 100644
+--- a/internal/terminal/shell_windows.go
++++ b/internal/terminal/shell_windows.go
+@@ -13,5 +13,5 @@ func killProcessGroupSig(cmd *exec.Cmd, sig syscall.Signal) {
+ 	if cmd == nil || cmd.Process == nil {
+ 		return
+ 	}
+-	cmd.Process.Kill()
++	_ = cmd.Process.Kill()
+ }
+diff --git a/internal/testfs/symlink.go b/internal/testfs/symlink.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..19f4f03a6beb3a286aa4d30e8c87c4c2ca9313f5
+--- /dev/null
++++ b/internal/testfs/symlink.go
+@@ -0,0 +1,36 @@
++// Package testfs provides filesystem fixtures for tests.
++package testfs
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"runtime"
++	"syscall"
++	"testing"
++)
++
++// Symlink creates a test fixture, skipping only when Windows denies the
++// privilege to create symbolic links. Other setup errors still fail the test.
++func Symlink(t testing.TB, target, link string) {
++	t.Helper()
++	if err := os.Symlink(target, link); err != nil {
++		const privilegeNotHeld = syscall.Errno(1314)
++		if runtime.GOOS == "windows" && errors.Is(err, privilegeNotHeld) {
++			t.Skipf("Windows cannot create symbolic links with this account: %v", err)
++		}
++		t.Fatalf("create symbolic link: %v", err)
++	}
++}
++
++// RequireSymlinks checks the fixture filesystem before exercising code that
++// creates its own symbolic links.
++func RequireSymlinks(t testing.TB, dir string) {
++	t.Helper()
++	probe, err := os.MkdirTemp(dir, "symlink-probe-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = os.RemoveAll(probe) }()
++	Symlink(t, probe, filepath.Join(probe, "link"))
++}
 diff --git a/internal/ws/protocol.go b/internal/ws/protocol.go
 index 96d56d3cf49b32d42c188b1916e417774dd53866..d4f3c6a649c33d856e5687b92293d788c7ce9285 100644
 --- a/internal/ws/protocol.go
@@ -3499,6 +4792,97 @@ index 96d56d3cf49b32d42c188b1916e417774dd53866..d4f3c6a649c33d856e5687b92293d788
  // MeetingEventData is the data payload for "live_event" events: one thing that
  // happened in a running meeting — a viewer asked for remote control, someone
  // joined, a member started sharing, or the minutes finished.
+diff --git a/scripts/lint-go.sh b/scripts/lint-go.sh
+index 24b6a094161ae1670da0edca0a4bb159dc2238c3..7573bf6cdf2777c7dc178b2c24e5b8a0f74be3f9 100755
+--- a/scripts/lint-go.sh
++++ b/scripts/lint-go.sh
+@@ -53,32 +53,33 @@ for arg in "$@"; do
+     esac
+ done
+ 
+-# 检测/安装 golangci-lint
+-ensure_golangci_lint() {
+-    if command -v golangci-lint >/dev/null 2>&1; then
+-        LOCAL_VERSION="$(golangci-lint version --short 2>/dev/null || echo "unknown")"
+-        if [ -n "$LINT_VERSION" ] && [ "v$LOCAL_VERSION" != "$LINT_VERSION" ] && [ "$LOCAL_VERSION" != "$LINT_VERSION" ]; then
+-            echo "⚠️  golangci-lint 版本不匹配: 本地=$LOCAL_VERSION, 要求=$LINT_VERSION"
+-            echo "   正在安装正确版本..."
+-            install_golangci_lint
+-        fi
+-    else
+-        echo "⚠️  未找到 golangci-lint，正在安装..."
+-        install_golangci_lint
+-    fi
+-}
++if [ -z "$LINT_VERSION" ]; then
++    echo "Missing golangci-lint version in $VERSION_FILE" >&2
++    exit 1
++fi
+ 
+-install_golangci_lint() {
+-    if [ -n "$LINT_VERSION" ]; then
+-        curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | \
+-            sh -s -- -b "$(go env GOPATH)/bin" "$LINT_VERSION"
+-    else
+-        curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | \
+-            sh -s -- -b "$(go env GOPATH)/bin"
++lint_bin="$(command -v golangci-lint || true)"
++local_version="$("$lint_bin" version --short 2>/dev/null || true)"
++if [ "${local_version#v}" != "${LINT_VERSION#v}" ]; then
++    go_host="$(go env GOHOSTOS)"
++    install_dir="$(go env GOBIN)"
++    if [ -z "$install_dir" ]; then
++        go_path="$(go env GOPATH)"
++        case "$go_host" in
++            windows) install_dir="${go_path%%;*}/bin" ;;
++            *) install_dir="${go_path%%:*}/bin" ;;
++        esac
+     fi
+-}
+-
+-ensure_golangci_lint
++    lint_bin="$install_dir/golangci-lint"
++    if [ "$go_host" = windows ]; then
++        lint_bin="$(cygpath -u "$install_dir")/golangci-lint.exe"
++    fi
++    local_version="$("$lint_bin" version --short 2>/dev/null || true)"
++    if [ "${local_version#v}" != "${LINT_VERSION#v}" ]; then
++        echo "Installing golangci-lint $LINT_VERSION..."
++        go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$LINT_VERSION"
++    fi
++fi
+ 
+ # 构建 lint 参数
+ LINT_ARGS="--timeout=5m"
+@@ -105,10 +106,10 @@ if [ "$DIFF_MODE" = true ]; then
+ fi
+ 
+ # 运行 lint
+-echo "🔍 运行 golangci-lint ($(golangci-lint version --short 2>/dev/null || echo "unknown"))..."
++echo "🔍 运行 golangci-lint ($("$lint_bin" version --short))..."
+ echo ""
+ 
+-if golangci-lint run $LINT_ARGS ./...; then
++if "$lint_bin" run $LINT_ARGS ./...; then
+     echo ""
+     echo "✅ Lint 检查通过"
+ else
+diff --git a/scripts/pre-push-checks.sh b/scripts/pre-push-checks.sh
+index 1eec495c14e22befd33f3fbcd59e4b2db540dc5a..dd1219f6ef330a289d3bb78a78485a71e3cce382 100755
+--- a/scripts/pre-push-checks.sh
++++ b/scripts/pre-push-checks.sh
+@@ -112,7 +112,10 @@ if command -v npx >/dev/null 2>&1 && [ -f "$ROOT_DIR/package.json" ]; then
+     # Plain-JS `<script setup>` blocks are invisible to vue-tsc, and TS syntax
+     # in them is valid JS that only throws at runtime — see the script's header.
+     run_check "Guard (plain-JS script blocks)" node scripts/check-js-script-blocks.mjs
+-    run_check "Lint (CSS)" npm run lint:css
++    if [ ! -d "$ROOT_DIR/web/node_modules/stylelint-config-standard" ]; then
++        run_check "Install (Frontend lint dependencies)" npm --prefix web ci
++    fi
++    run_check "Lint (CSS)" npm --prefix web run lint:css
+ else
+     echo -e "${YELLOW}⚠️  跳过 Frontend typecheck（未找到 npm/node_modules）${NC}"
+     echo ""
 diff --git a/web/src/App.vue b/web/src/App.vue
 index a655e0af42d403524ef6c11dd68d928f6dae5c53..32e8edf4824083dbec41d6710b62ca1cfa498e85 100644
 --- a/web/src/App.vue
