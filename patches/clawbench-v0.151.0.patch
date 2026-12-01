@@ -4868,10 +4868,20 @@ index 24b6a094161ae1670da0edca0a4bb159dc2238c3..7573bf6cdf2777c7dc178b2c24e5b8a0
      echo "✅ Lint 检查通过"
  else
 diff --git a/scripts/pre-push-checks.sh b/scripts/pre-push-checks.sh
-index 1eec495c14e22befd33f3fbcd59e4b2db540dc5a..dd1219f6ef330a289d3bb78a78485a71e3cce382 100755
+index 1eec495c14e22befd33f3fbcd59e4b2db540dc5a..caff0be10a44fd6099fcaacac33462f8f6709d7c 100755
 --- a/scripts/pre-push-checks.sh
 +++ b/scripts/pre-push-checks.sh
-@@ -112,7 +112,10 @@ if command -v npx >/dev/null 2>&1 && [ -f "$ROOT_DIR/package.json" ]; then
+@@ -80,7 +80,8 @@ fi
+ # -timeout matches CI: the per-binary default is 10 min and internal/service
+ # already runs 271–464 s on the Windows runner, so the default turns a slow
+ # machine into a red build. See the note on the `Go test` step in ci.yml.
+-run_check "Test (Go)" go test -timeout 20m ./...
++# Validate the current checkout without reading or saving cached test results.
++run_check "Test (Go)" go test -count=1 -timeout 20m ./...
+ 
+ # SDK 是独立的 Go 模块 / npm 包：根目录的 `go test ./...` 和 vitest 都不会进去，
+ # 不单独跑就等于没有测试。
+@@ -112,7 +113,10 @@ if command -v npx >/dev/null 2>&1 && [ -f "$ROOT_DIR/package.json" ]; then
      # Plain-JS `<script setup>` blocks are invisible to vue-tsc, and TS syntax
      # in them is valid JS that only throws at runtime — see the script's header.
      run_check "Guard (plain-JS script blocks)" node scripts/check-js-script-blocks.mjs
