@@ -1560,6 +1560,30 @@ index 49c9846ce93b44783b274c00920b6595d28fa6fb..3fa269b787c8ef0c33e6dde46aa0f202
  	// The acting message must still be queued. Two reasons: a stale bubble (its
  	// turn already ran) should not kill the current turn, and interrupting with
  	// nothing queued would stop the reply and have nothing to run — a net loss.
+diff --git a/internal/handler/session_move_test.go b/internal/handler/session_move_test.go
+index 37f4c914d63aa12096b0321ae0f04accb45ff638..f661ec19cc12e96d02cfce8df12fd75554cabc79 100644
+--- a/internal/handler/session_move_test.go
++++ b/internal/handler/session_move_test.go
+@@ -389,17 +389,11 @@ func TestServeAISessionUpdate_MoveRefusesProjectScopedChatAgent(t *testing.T) {
+ 	target := moveTargetProject(t, env)
+ 	sessionID, err := service.CreateSession(env.ProjectDir, "claude", "scoped agent", "claude", "claude", "default", "chat")
+ 	require.NoError(t, err)
+-	origList := model.AgentList
++	// setupTestEnv installs a fresh agent registry and teardown restores the
++	// pre-test globals, so this test only needs to swap in its own agent.
+ 	scoped := &model.Agent{ID: "claude-agent", Name: "Claude Scoped"}
+-	orig := model.Agents["claude"]
+ 	model.Agents["claude"] = scoped
+ 	model.AgentList = []*model.Agent{scoped}
+-	t.Cleanup(func() {
+-		if orig != nil {
+-			model.Agents["claude"] = orig
+-		}
+-		model.AgentList = origList
+-	})
+ 	srcProjectID, err := store.ProjectIDForPath(env.ProjectDir)
+ 	require.NoError(t, err)
+ 	scoped.ProjectID = &srcProjectID
 diff --git a/internal/handler/settings.go b/internal/handler/settings.go
 index c8354ecffe9d36764fbaba44f9cdf97c0b8743e0..7710942c130060a5128322d7a89f6f9b3a8e0a63 100644
 --- a/internal/handler/settings.go
