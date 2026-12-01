@@ -5482,10 +5482,10 @@ index 7b2e3d853c7c82a7f69701da95883e29352ae97c..37ae1a3aeb320033c3c15ce6463b5092
      // visible as text until the turn settles, and the backend converts it at
      // Finalize. Rendering a card from a partial payload would show a card whose
 diff --git a/web/src/components/media/PdfPreview.vue b/web/src/components/media/PdfPreview.vue
-index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e3376546be5e7e 100644
+index e83b310bcf4eace92a58be366c030a00ea0458ef..9fa869a684a6c0430968e1a83a837ebd236a86b7 100644
 --- a/web/src/components/media/PdfPreview.vue
 +++ b/web/src/components/media/PdfPreview.vue
-@@ -2,13 +2,13 @@
+@@ -2,15 +2,16 @@
    <div class="pdf-preview-container">
      <!-- Pages -->
      <div class="pdf-pages-scroll" ref="scrollRef" @scroll="onScroll" @touchstart.passive="onTouchStart" @touchmove="onTouchMove" @touchend="onTouchEnd" @touchcancel="onTouchEnd" @wheel="onWheel">
@@ -5499,9 +5499,13 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 -          :style="pageScaleStyle"
 +          :style="pageStyle(page)"
          >
-           <canvas :ref="el => setCanvasRef(page, el)" class="pdf-page-canvas" />
+-          <canvas :ref="el => setCanvasRef(page, el)" class="pdf-page-canvas" />
++          <canvas :ref="el => setCanvasRef(page, el)" class="pdf-page-canvas" width="0" height="0" />
++          <div class="pdf-detail-layer" aria-hidden="true" />
            <!-- Transparent, selectable text over the canvas. This is the ONLY
-@@ -83,10 +83,39 @@ import {
+                selectable content in a PDF preview: without it a drag selects
+                nothing, so neither the quote bar nor find could ever trigger. -->
+@@ -83,10 +84,43 @@ import {
    wrapTextMatch,
  } from '@/utils/documentSearch.ts'
  import { countItemMatches, locatePageMatch } from '@/utils/pdfTextSearch.ts'
@@ -5509,8 +5513,11 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +  MAX_CANVAS_PIXELS,
 +  MAX_CANVAS_PIXELS_TOUCH,
 +  canvasOutputScale,
++  containsPdfRegion,
++  paddedPdfRegion,
 +  pickPagesToRelease,
 +  pinchPreviewTransform,
++  visiblePdfRegion,
 +} from '@/utils/pdfRenderBudget.ts'
  
  const MIN_SCALE = 0.25
@@ -5519,6 +5526,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +/** Re-render the visible pages this long after the last zoom step, so a run
 + *  of Ctrl+wheel ticks costs one render instead of one per tick. */
 +const RERENDER_DELAY_MS = 120
++const DETAIL_SCROLL_DELAY_MS = 80
 +/** Canvases kept painted; farther pages drop their bitmap (pdf.js's own viewer
 + *  keeps a similar buffer). Visible pages are never dropped. */
 +const MAX_RENDERED_PAGES = 10
@@ -5541,7 +5549,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
  
  const { t } = useI18n()
  
-@@ -171,6 +200,7 @@ const error = ref('')
+@@ -171,6 +205,7 @@ const error = ref('')
  
  // DOM refs
  const scrollRef = ref(null)
@@ -5549,7 +5557,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
  const canvasRefs = {}
  const searchBarRef = ref(null)
  
-@@ -190,7 +220,15 @@ const renderGen = {} // pageNum -> generation counter
+@@ -190,7 +225,19 @@ const renderGen = {} // pageNum -> generation counter
  
  // Observer for lazy rendering
  let observer = null
@@ -5563,32 +5571,34 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +/** Pages intersecting the observer's root margin, kept by the observer. */
 +const visiblePages = new Set()
 +let rerenderTimer = 0
++let detailTimer = 0
++let detailResizeObserver = null
++const detailJobs = new Map()
++const paintedDetails = new Map()
  
  // Viewport info per page (from pdf.getPage at scale=1)
  const pageViewports = ref([])
-@@ -249,7 +287,20 @@ const pagesInnerStyle = computed(() => {
+@@ -249,7 +296,18 @@ const pagesInnerStyle = computed(() => {
  // The text layer is laid out at scale 1 (positions are percentages of the
  // page, font sizes are in PDF units), so zoom only has to publish the current
  // scale as a CSS variable — see the .pdf-text-layer rules below.
 -const pageScaleStyle = computed(() => ({ '--total-scale-factor': String(scale.value) }))
 +//
-+// `contain-intrinsic-size` pairs with `content-visibility: auto` on the
-+// wrapper: off-screen pages skip style, layout and paint (including the
-+// text-layer spans a zoom would otherwise restyle on every visited page) while
-+// still reserving their exact size, so scroll positions do not shift.
++// Explicit dimensions reserve page geometry even when a bitmap is absent or
++// content-visibility skips its off-screen children.
 +function pageStyle(page) {
 +  const style = { '--total-scale-factor': String(scale.value) }
 +  const vp = pageViewports.value[page - 1]
 +  if (vp) {
-+    style['contain-intrinsic-size'] =
-+      `${Math.floor(vp.width * scale.value)}px ${Math.floor(vp.height * scale.value)}px`
++    style.width = `${Math.max(1, Math.floor(vp.width * scale.value))}px`
++    style.height = `${Math.max(1, Math.floor(vp.height * scale.value))}px`
 +  }
 +  return style
 +}
  
  // Methods
  function setCanvasRef(page, el) {
-@@ -266,6 +317,8 @@ async function loadPdf() {
+@@ -266,6 +324,8 @@ async function loadPdf() {
    loading.value = true
    error.value = ''
    renderedPages.clear()
@@ -5597,7 +5607,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
    resetTextLayers()
    resetSearchState()
  
-@@ -288,13 +341,13 @@ async function loadPdf() {
+@@ -288,13 +348,13 @@ async function loadPdf() {
      pageCount.value = pdfDoc.numPages
      currentPage.value = 1
  
@@ -5618,7 +5628,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
  
      loading.value = false
      await nextTick()
-@@ -325,7 +378,7 @@ async function loadPdf() {
+@@ -325,7 +385,7 @@ async function loadPdf() {
  }
  
  async function renderPage(pageNum, force = false) {
@@ -5627,28 +5637,33 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
    const canvas = canvasRefs[pageNum]
    if (!canvas) return
  
-@@ -338,25 +391,47 @@ async function renderPage(pageNum, force = false) {
+@@ -338,24 +398,49 @@ async function renderPage(pageNum, force = false) {
      renderTasks[pageNum] = null
    }
  
 -  renderedPages.add(pageNum)
 +  const renderScale = scale.value
++  const doc = pdfDoc
 +  renderedPages.set(pageNum, renderScale)
 +  let offscreen = null
  
    try {
-     const page = await pdfDoc.getPage(pageNum)
-     if (renderGen[pageNum] !== gen) return
+-    const page = await pdfDoc.getPage(pageNum)
+-    if (renderGen[pageNum] !== gen) return
 -    const viewport = page.getViewport({ scale: scale.value })
 -    const ctx = canvas.getContext('2d')
 -
 -    const dpr = window.devicePixelRatio || 1
 -    canvas.width = Math.floor(viewport.width * dpr)
 -    canvas.height = Math.floor(viewport.height * dpr)
-+    const viewport = page.getViewport({ scale: renderScale })
-     canvas.style.width = Math.floor(viewport.width) + 'px'
-     canvas.style.height = Math.floor(viewport.height) + 'px'
+-    canvas.style.width = Math.floor(viewport.width) + 'px'
+-    canvas.style.height = Math.floor(viewport.height) + 'px'
 -    ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+-
+-    const task = page.render({ canvasContext: ctx, viewport })
++    const page = await doc.getPage(pageNum)
++    if (renderGen[pageNum] !== gen || pdfDoc !== doc) return
++    const viewport = page.getViewport({ scale: renderScale })
 +
 +    // Backing store at the device pixel ratio, capped by a pixel budget: an
 +    // uncapped zoomed page on a ~3x phone asks for tens of megapixels.
@@ -5660,32 +5675,41 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +    // for the whole render, which reads as flicker while zooming.
 +    if (paintedPages.has(pageNum)) offscreen = document.createElement('canvas')
 +    const target = offscreen || canvas
-+    target.width = Math.floor(viewport.width * outputScale)
-+    target.height = Math.floor(viewport.height * outputScale)
-+    // pdf.js fills the page background itself, so the canvas can be opaque.
-+    const ctx = target.getContext('2d', { alpha: false })
-+    ctx.setTransform(outputScale, 0, 0, outputScale, 0, 0)
- 
-     const task = page.render({ canvasContext: ctx, viewport })
++    target.width = Math.max(1, Math.floor(viewport.width * outputScale))
++    target.height = Math.max(1, Math.floor(viewport.height * outputScale))
++    const ctx = target.getContext('2d')
++    if (!ctx || ctx.isContextLost?.()) throw new Error('PDF page canvas unavailable')
++    // PDF.js clears the canvas before applying this transform. Pre-scaling
++    // the context would also shrink that clear when outputScale is below 1.
++    const transform = [outputScale, 0, 0, outputScale, 0, 0]
++    const task = page.render({ canvasContext: ctx, viewport, transform })
      renderTasks[pageNum] = task
      await task.promise
-     if (renderGen[pageNum] !== gen) return
++    if (renderGen[pageNum] !== gen || pdfDoc !== doc) return
++    if (ctx.isContextLost?.()) throw new Error('PDF page canvas lost')
 +    if (offscreen) {
++      const display = canvas.getContext('2d')
++      if (!display || display.isContextLost?.()) throw new Error('PDF display canvas unavailable')
 +      canvas.width = offscreen.width
 +      canvas.height = offscreen.height
-+      canvas.getContext('2d', { alpha: false }).drawImage(offscreen, 0, 0)
++      display.drawImage(offscreen, 0, 0)
 +    }
 +    paintedPages.add(pageNum)
 +    trimRenderedPages()
 +
 +    await whenIdle()
-+    if (renderGen[pageNum] !== gen) return
+     if (renderGen[pageNum] !== gen) return
      await ensureTextLayer(pageNum, page)
      if (currentSearchRegex) {
-       applyPageHighlights(pageNum)
-@@ -365,18 +440,49 @@ async function renderPage(pageNum, force = false) {
+@@ -363,20 +448,156 @@ async function renderPage(pageNum, force = false) {
+       applyActiveMark()
+     }
    } catch {
-     if (renderGen[pageNum] === gen) renderedPages.delete(pageNum)
+-    if (renderGen[pageNum] === gen) renderedPages.delete(pageNum)
++    if (renderGen[pageNum] === gen) {
++      renderedPages.delete(pageNum)
++      if (!paintedPages.has(pageNum)) canvas.width = canvas.height = 0
++    }
    } finally {
 +    if (offscreen) {
 +      offscreen.width = 0
@@ -5697,6 +5721,107 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
    }
  }
  
++function disposeDetailCanvas(canvas) {
++  canvas.remove()
++  canvas.width = canvas.height = 0
++}
++
++function cancelDetailJob(pageNum) {
++  const job = detailJobs.get(pageNum)
++  detailJobs.delete(pageNum)
++  job?.task?.cancel()
++}
++
++function releaseDetail(pageNum) {
++  cancelDetailJob(pageNum)
++  const detail = paintedDetails.get(pageNum)
++  if (detail) disposeDetailCanvas(detail.canvas)
++  paintedDetails.delete(pageNum)
++}
++
++async function renderDetail(pageNum, layer, visible, width, height, dpr, maxPixels) {
++  const renderScale = scale.value
++  const painted = paintedDetails.get(pageNum)
++  if (painted?.scale === renderScale && painted.dpr === dpr && containsPdfRegion(painted.region, visible)) {
++    cancelDetailJob(pageNum)
++    return
++  }
++  const pending = detailJobs.get(pageNum)
++  if (pending?.scale === renderScale && pending.dpr === dpr && containsPdfRegion(pending.region, visible)) return
++
++  cancelDetailJob(pageNum)
++  const region = paddedPdfRegion(visible, width, height, dpr, maxPixels)
++  const job = { region, scale: renderScale, dpr, task: null }
++  const doc = pdfDoc
++  detailJobs.set(pageNum, job)
++  let canvas = null
++
++  try {
++    const page = await doc.getPage(pageNum)
++    if (detailJobs.get(pageNum) !== job) return
++    const cssWidth = region.right - region.left
++    const cssHeight = region.bottom - region.top
++    const ratio = canvasOutputScale(cssWidth, cssHeight, dpr, maxPixels)
++    canvas = document.createElement('canvas')
++    canvas.width = Math.max(1, Math.floor(cssWidth * ratio))
++    canvas.height = Math.max(1, Math.floor(cssHeight * ratio))
++    Object.assign(canvas.style, {
++      left: `${region.left}px`, top: `${region.top}px`,
++      width: `${cssWidth}px`, height: `${cssHeight}px`,
++    })
++    const ctx = canvas.getContext('2d')
++    if (!ctx || ctx.isContextLost?.()) return
++    const viewport = page.getViewport({ scale: renderScale })
++    const transform = [ratio, 0, 0, ratio, -region.left * ratio, -region.top * ratio]
++    job.task = page.render({ canvasContext: ctx, viewport, transform })
++    await job.task.promise
++    if (detailJobs.get(pageNum) !== job || ctx.isContextLost?.()) return
++    if (painted) disposeDetailCanvas(painted.canvas)
++    layer.append(canvas)
++    paintedDetails.set(pageNum, { ...job, canvas })
++    canvas = null
++  } catch {
++    // A cancelled or failed detail leaves the page bitmap and any old detail
++    // intact. The next viewport update can retry.
++  } finally {
++    if (canvas) disposeDetailCanvas(canvas)
++    if (detailJobs.get(pageNum) === job) detailJobs.delete(pageNum)
++  }
++}
++
++function renderVisibleDetails() {
++  const scroller = scrollRef.value
++  if (!scroller || !pdfDoc || pinch || rerenderTimer) return
++  const bounds = scroller.getBoundingClientRect()
++  const left = bounds.left + scroller.clientLeft
++  const top = bounds.top + scroller.clientTop
++  const view = { left, top, right: left + scroller.clientWidth, bottom: top + scroller.clientHeight }
++  const dpr = window.devicePixelRatio || 1
++  const maxPixels = maxCanvasPixels()
++  const needed = new Set()
++  for (const pageNum of visiblePages) {
++    const wrapper = canvasRefs[pageNum]?.parentElement
++    const vp = pageViewports.value[pageNum - 1]
++    if (!wrapper || !vp) continue
++    const region = visiblePdfRegion(wrapper.getBoundingClientRect(), view)
++    if (!region) continue
++    if (!renderedPages.has(pageNum)) void renderPage(pageNum)
++    const width = vp.width * scale.value
++    const height = vp.height * scale.value
++    if (canvasOutputScale(width, height, dpr, maxPixels) >= dpr) continue
++    needed.add(pageNum)
++    void renderDetail(pageNum, wrapper.querySelector('.pdf-detail-layer'), region, Math.floor(width), Math.floor(height), dpr, maxPixels)
++  }
++  for (const pageNum of new Set([...paintedDetails.keys(), ...detailJobs.keys()])) {
++    if (!needed.has(pageNum)) releaseDetail(pageNum)
++  }
++}
++
++function scheduleDetails() {
++  clearTimeout(detailTimer)
++  detailTimer = setTimeout(renderVisibleDetails, DETAIL_SCROLL_DELAY_MS)
++}
++
 +/**
 + * Drop a page's bitmap. The canvas keeps its CSS size, so layout and scroll
 + * position are unchanged; the page repaints when it scrolls back into range.
@@ -5709,6 +5834,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +  }
 +  renderedPages.delete(pageNum)
 +  paintedPages.delete(pageNum)
++  releaseDetail(pageNum)
 +  const canvas = canvasRefs[pageNum]
 +  if (canvas) {
 +    canvas.width = 0
@@ -5734,7 +5860,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
   * That keeps the layer valid across zoom changes instead of rebuilding it.
   */
  async function ensureTextLayer(pageNum, page) {
-@@ -478,7 +584,9 @@ async function runSearch() {
+@@ -478,7 +699,9 @@ async function runSearch() {
      counts[i] = countItemMatches(pageTextItems.value[i], re)
    }
    searchCounts.value = counts
@@ -5745,15 +5871,29 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
    applyActiveMark()
  }
  
-@@ -589,28 +697,92 @@ function updateCanvasCssSizes() {
-   }
+@@ -525,8 +748,7 @@ function applyActiveMark() {
+ async function jumpToActiveMatch() {
+   const loc = locatePageMatch(searchCounts.value, searchActive.value)
+   if (!loc || !pdfDoc) return
+-  // A never-rendered page has no canvas size yet, so its wrapper is 300x150 and
+-  // the mark's position would be measured against that box. Render it first.
++  // A never-rendered page may not have a selectable text layer yet.
+   if (!renderedPages.has(loc.page)) await renderPage(loc.page)
+   const page = await pdfDoc.getPage(loc.page)
+   await ensureTextLayer(loc.page, page)
+@@ -577,38 +799,93 @@ function closeSearch() {
+   emit('closeSearch')
  }
  
--// Mark all pages as needing re-render, then re-render visible ones
--function invalidateAndRerender() {
--  renderedPages.clear()
--  // Re-render visible pages with new scale
--  renderVisiblePages()
+-// Update CSS dimensions of all page canvases for instant visual scaling
+-function updateCanvasCssSizes() {
+-  for (const [pageNum, canvas] of Object.entries(canvasRefs)) {
+-    if (!canvas) continue
+-    const vp = pageViewports.value[pageNum - 1]
+-    if (vp) {
+-      canvas.style.width = Math.floor(vp.width * scale.value) + 'px'
+-      canvas.style.height = Math.floor(vp.height * scale.value) + 'px'
+-    }
 +// After a zoom, re-render the pages on screen at the new scale. Pages that
 +// are rendered at another scale are stale, and renderPage redraws them; pages
 +// that come into view later render at the current scale through the observer.
@@ -5764,11 +5904,20 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +  if (paintedPages.size === 0) {
 +    rerenderTimer = 0
 +    renderVisiblePages()
++    renderVisibleDetails()
 +    return
-+  }
+   }
+-}
+-
+-// Mark all pages as needing re-render, then re-render visible ones
+-function invalidateAndRerender() {
+-  renderedPages.clear()
+-  // Re-render visible pages with new scale
+-  renderVisiblePages()
 +  rerenderTimer = setTimeout(() => {
 +    rerenderTimer = 0
 +    renderVisiblePages()
++    renderVisibleDetails()
 +  }, RERENDER_DELAY_MS)
  }
  
@@ -5792,10 +5941,10 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
      if (rect.bottom >= containerTop - 500 && rect.top <= containerTop + containerH + 500) {
 -      renderPage(i, true)
 +      renderPage(i)
-     }
-   }
- }
- 
++    }
++  }
++}
++
 +/**
 + * The page under a client point, as fractions of that page's box. Captured
 + * before a zoom and restored after it, so the content under the fingers (or
@@ -5821,8 +5970,8 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +        fy: (clientY - rect.top) / rect.height,
 +      }
 +      if (distance === 0) break
-+    }
-+  }
+     }
+   }
 +  return best
 +}
 +
@@ -5840,12 +5989,11 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +  scale.value = clampScale(nextScale)
 +  await nextTick()
 +  restoreAnchor(anchor, clientX, clientY)
-+}
-+
++  scheduleDetails()
+ }
+ 
  // Navigation
- function scrollToPage(pageNum) {
-   const el = scrollRef.value
-@@ -630,37 +802,99 @@ function fitWidth() {
+@@ -630,52 +907,115 @@ function fitWidth() {
    }
  }
  
@@ -5944,15 +6092,15 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +  if (pinchRafId) {
 +    cancelAnimationFrame(pinchRafId)
 +    pinchRafId = 0
-   }
++  }
 +  const style = innerRef.value?.style
 +  if (style) {
 +    style.transform = ''
 +    style.transformOrigin = ''
 +    style.willChange = ''
-+  }
-+}
-+
+   }
+ }
+ 
 +async function finishPinch() {
 +  const p = pinch
 +  pinch = null
@@ -5963,10 +6111,11 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +  const anchor = captureAnchor(p.x, p.y)
 +  clearPinchPreview()
 +  await zoomAt(p.startScale * p.ratio, p.x, p.y, anchor)
- }
- 
++}
++
  // Ctrl+scroll-to-zoom (desktop)
-@@ -669,7 +903,7 @@ function onWheel(e) {
+ function onWheel(e) {
+   if (e.ctrlKey || e.metaKey) {
      // Prevent browser page zoom while we zoom the PDF instead.
      e.preventDefault()
      const delta = e.deltaY > 0 ? -0.1 : 0.1
@@ -5975,7 +6124,14 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
    }
  }
  
-@@ -687,19 +921,25 @@ function updateCurrentPage() {
+ // Scroll tracking
+ let scrollRafId = 0
+ function onScroll() {
++  if (!pinch) scheduleDetails()
+   if (scrollRafId) return
+   scrollRafId = requestAnimationFrame(() => {
+     scrollRafId = 0
+@@ -687,19 +1027,25 @@ function updateCurrentPage() {
    if (!scrollRef.value || pageCount.value === 0) return
    const containerTop = scrollRef.value.getBoundingClientRect().top
    const containerH = scrollRef.value.clientHeight
@@ -6006,7 +6162,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
    if (bestPage !== currentPage.value) {
      currentPage.value = bestPage
    }
-@@ -708,16 +948,22 @@ function updateCurrentPage() {
+@@ -708,18 +1054,25 @@ function updateCurrentPage() {
  // IntersectionObserver for lazy rendering
  function setupObserver() {
    if (observer) observer.disconnect()
@@ -6036,8 +6192,43 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +        if (i !== pageNum) renderPage(i)
        }
      }
++    scheduleDetails()
    }, {
-@@ -757,6 +1003,9 @@ onUnmounted(() => {
+     root: scrollRef.value,
+     rootMargin: '200px 0px',
+@@ -727,7 +1080,7 @@ function setupObserver() {
+ 
+   nextTick(() => {
+     const wrappers = scrollRef.value?.querySelectorAll('.pdf-page-wrapper')
+-    wrappers?.forEach(wrapper => observer.observe(wrapper))
++    wrappers?.forEach(wrapper => observer?.observe(wrapper))
+   })
+ }
+ 
+@@ -738,6 +1091,9 @@ function handleDownload() {
+ 
+ // Cancel all in-flight page renders (used on teardown / file switch).
+ function cancelAllRenders() {
++  clearTimeout(detailTimer)
++  for (const pageNum of new Set([...paintedDetails.keys(), ...detailJobs.keys()])) releaseDetail(pageNum)
++  for (const pageNum of Object.keys(renderGen)) renderGen[pageNum]++
+   for (const key of Object.keys(renderTasks)) {
+     if (renderTasks[key]) {
+       renderTasks[key].cancel()
+@@ -749,14 +1105,22 @@ function cancelAllRenders() {
+ // Lifecycle
+ onMounted(() => {
+   loadPdf()
++  if (typeof ResizeObserver === 'function' && scrollRef.value) {
++    detailResizeObserver = new ResizeObserver(scheduleDetails)
++    detailResizeObserver.observe(scrollRef.value)
++  }
+ })
+ 
+ onUnmounted(() => {
+   if (observer) { observer.disconnect(); observer = null }
++  detailResizeObserver?.disconnect()
+   cancelAllRenders()
    resetTextLayers()
    if (pdfDoc) { pdfDoc.destroy(); pdfDoc = null }
    if (scrollRafId) { cancelAnimationFrame(scrollRafId); scrollRafId = 0 }
@@ -6047,7 +6238,7 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
  })
  
  // Re-load when file changes
-@@ -764,15 +1013,17 @@ watch(() => props.file?.path, (newPath, oldPath) => {
+@@ -764,16 +1128,18 @@ watch(() => props.file?.path, (newPath, oldPath) => {
    if (newPath && newPath !== oldPath) {
      if (observer) { observer.disconnect(); observer = null }
      cancelAllRenders()
@@ -6061,27 +6252,50 @@ index e83b310bcf4eace92a58be366c030a00ea0458ef..7a172e2b0378c8eb7e0e361a10e33765
 +// Re-render when scale changes: instant CSS resize (the old bitmap stretches),
 +// then one settled high-res render of the visible pages.
  watch(scale, () => {
-   updateCanvasCssSizes()
+-  updateCanvasCssSizes()
 -  invalidateAndRerender()
+-})
++  for (const pageNum of new Set([...paintedDetails.keys(), ...detailJobs.keys()])) releaseDetail(pageNum)
 +  scheduleRerender()
- })
++}, { flush: 'post' })
  
  // The find bar is owned by the overlay (like the markdown/HTML previews), so
-@@ -835,6 +1086,9 @@ defineExpose({
+ // opening it must re-run whatever query was left from a previous open, and
+@@ -835,13 +1201,29 @@ defineExpose({
    box-shadow: 0 1px calc(4 * var(--dp)) rgba(0, 0, 0, 0.2);
    border-radius: var(--radius-xs);
    flex-shrink: 0;
-+  /* Skip style/layout/paint of off-screen pages; their size is reserved by
-+     the inline contain-intrinsic-size (see pageStyle). */
++  /* The inline width and height reserve space for skipped children. */
 +  content-visibility: auto;
  }
  
  .pdf-page-canvas {
+   display: block;
++  width: 100%;
++  height: 100%;
+   border-radius: var(--radius-xs);
+ }
+ 
++.pdf-detail-layer {
++  position: absolute;
++  inset: 0;
++  overflow: hidden;
++  pointer-events: none;
++}
++
++.pdf-detail-layer :deep(canvas) {
++  position: absolute;
++  display: block;
++}
++
+ /* Global loading overlay */
+ .pdf-loading-overlay {
+   position: absolute;
 diff --git a/web/src/components/media/__tests__/PdfPreview.test.ts b/web/src/components/media/__tests__/PdfPreview.test.ts
-index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c70772025ea2f 100644
+index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..47d91b891fe8f1ca055e45e410b0a9fd49eb0697 100644
 --- a/web/src/components/media/__tests__/PdfPreview.test.ts
 +++ b/web/src/components/media/__tests__/PdfPreview.test.ts
-@@ -293,3 +293,181 @@ describe('PdfPreview', () => {
+@@ -293,3 +293,245 @@ describe('PdfPreview', () => {
      expect(after[1].find('mark').classes()).toContain('md-search-match-active')
    })
  })
@@ -6091,10 +6305,11 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +// preview must not redraw pages it already shows, must not re-layout on every
 +// pinch move, and must not keep every visited page's bitmap alive.
 +describe('PdfPreview render budget', () => {
-+  type RenderCall = { page: number; canvas: HTMLCanvasElement }
++  type RenderCall = { page: number; canvas: HTMLCanvasElement; transform: number[] }
 +  let renders: RenderCall[]
 +  let ioCallback: ((entries: Array<{ target: Element; isIntersecting: boolean }>) => void) | null
 +  let rafQueue: FrameRequestCallback[]
++  let rejectDetail = false
 +  const contexts = new WeakMap<HTMLCanvasElement, any>()
 +
 +  function contextFor(canvas: HTMLCanvasElement) {
@@ -6110,6 +6325,7 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +    renders = []
 +    ioCallback = null
 +    rafQueue = []
++    rejectDetail = false
 +    globalThis.IntersectionObserver = class {
 +      constructor(cb: any) { ioCallback = cb }
 +      observe() {}
@@ -6132,12 +6348,13 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +    for (const cb of queue) cb(0)
 +  }
 +
-+  async function mountDoc(numPages: number) {
++  async function mountDoc(numPages: number, size = 100, viewportWidth = 0, viewportHeight = 0) {
 +    const page = (n: number) => ({
-+      getViewport: vi.fn(({ scale }: { scale: number }) => ({ width: 100 * scale, height: 100 * scale })),
-+      render: vi.fn(({ canvasContext }: any) => {
-+        renders.push({ page: n, canvas: canvasContext.canvas })
-+        return { promise: Promise.resolve(), cancel: vi.fn() }
++      getViewport: vi.fn(({ scale }: { scale: number }) => ({ width: size * scale, height: size * scale })),
++      render: vi.fn(({ canvasContext, transform }: any) => {
++        renders.push({ page: n, canvas: canvasContext.canvas, transform })
++        const fail = rejectDetail && transform[4] < 0
++        return { promise: fail ? Promise.reject(new Error('Detail render failed')) : Promise.resolve(), cancel: vi.fn() }
 +      }),
 +      getTextContent: vi.fn(async () => ({ items: [] })),
 +      streamTextContent: vi.fn(async () => ({ items: [] })),
@@ -6154,6 +6371,10 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +      props: { file: { name: 'doc.pdf', path: 'doc.pdf' } },
 +      global: { stubs, plugins: [i18n] },
 +      attachTo: document.body,
++    })
++    Object.defineProperties(wrapper.find('.pdf-pages-scroll').element, {
++      clientWidth: { value: viewportWidth },
++      clientHeight: { value: viewportHeight },
 +    })
 +    await flushPromises()
 +    return wrapper
@@ -6193,8 +6414,8 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +    const wrapper = await mountDoc(3)
 +    const scroller = wrapper.find('.pdf-pages-scroll').element
 +    const inner = wrapper.find('.pdf-pages-inner').element as HTMLElement
-+    const canvas = wrapper.find('[data-page="1"] canvas').element as HTMLCanvasElement
-+    const widthBefore = canvas.style.width
++    const page = wrapper.find('[data-page="1"]').element as HTMLElement
++    const widthBefore = page.style.width
 +    const before = renders.length
 +
 +    touch(scroller, 'touchstart', [[100, 100], [200, 100]])
@@ -6207,7 +6428,7 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +
 +    // Mid-gesture: only the transform changes. No canvas resize, no render.
 +    expect(inner.style.transform).toBe('translate(0px, 0px) scale(2)')
-+    expect(canvas.style.width).toBe(widthBefore)
++    expect(page.style.width).toBe(widthBefore)
 +    expect(renders.length).toBe(before)
 +
 +    touch(scroller, 'touchend', [])
@@ -6215,7 +6436,7 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +    expect(inner.style.transform).toBe('')
 +    expect(inner.style.willChange).toBe('')
 +    // Committed: fit-to-width in jsdom is the 0.25 floor, doubled by the pinch.
-+    expect(canvas.style.width).toBe('50px')
++    expect(page.style.width).toBe('50px')
 +
 +    // One settled re-render of the stale pages after the gesture.
 +    await settle()
@@ -6259,8 +6480,65 @@ index 8aa285411ff2a01921e2f6b9cdbd00b41920ba08..f2848efc08095856cfd7f52efe3c7077
 +    // keeps its CSS size, so the layout does not move.
 +    expect(canvases[0].width).toBeGreaterThan(0)
 +    expect(canvases[13].width).toBe(0)
-+    expect(canvases[13].style.width).toBe('25px')
++    expect(canvases[13].parentElement?.style.width).toBe('25px')
 +    wrapper.unmount()
++  })
++
++  it('draws and replaces a bounded full-DPR detail after horizontal panning', async () => {
++    vi.spyOn(window, 'devicePixelRatio', 'get').mockReturnValue(3.5)
++    vi.stubGlobal('matchMedia', () => ({ matches: true }))
++    try {
++      const wrapper = await mountDoc(1, 700, 360, 550)
++      const scroller = wrapper.find('.pdf-pages-scroll').element
++      const page = wrapper.find('[data-page="1"]').element as HTMLElement
++      let left = -400
++      vi.spyOn(page, 'getBoundingClientRect').mockImplementation(
++        () => new DOMRect(left, -500, parseFloat(page.style.width), parseFloat(page.style.height)),
++      )
++
++      ioCallback!([{ target: page, isIntersecting: true }])
++      await settle()
++      expect(wrapper.find('.pdf-detail-layer canvas').exists()).toBe(false)
++
++      touch(scroller, 'touchstart', [[130, 200], [230, 200]])
++      touch(scroller, 'touchmove', [[-320, 200], [680, 200]])
++      touch(scroller, 'touchend', [])
++      await settle()
++      const detail = wrapper.find<HTMLCanvasElement>('.pdf-detail-layer canvas').element
++      const base = renders.findLast((render) => render.transform[4] === 0)!
++      expect(base.transform[0]).toBeLessThan(1)
++      expect(contextFor(base.canvas).setTransform).not.toHaveBeenCalled()
++      expect(renders.find((render) => render.canvas === detail)?.transform[0]).toBe(3.5)
++      expect(detail.width * detail.height).toBeLessThanOrEqual(5_242_880)
++
++      left -= 20
++      scroller.dispatchEvent(new Event('scroll'))
++      await settle()
++      expect(wrapper.find('.pdf-detail-layer canvas').element).toBe(detail)
++
++      left -= 850
++      rejectDetail = true
++      scroller.dispatchEvent(new Event('scroll'))
++      await settle()
++      expect(wrapper.find('.pdf-detail-layer canvas').element).toBe(detail)
++      expect(detail.width).toBeGreaterThan(0)
++
++      rejectDetail = false
++      scroller.dispatchEvent(new Event('scroll'))
++      await settle()
++      const next = wrapper.find<HTMLCanvasElement>('.pdf-detail-layer canvas').element
++      expect(next).not.toBe(detail)
++      expect(parseFloat(next.style.left)).toBeGreaterThan(1000)
++      expect(detail.width).toBe(0)
++
++      left -= 4000
++      ioCallback!([{ target: page, isIntersecting: false }])
++      await settle()
++      expect(wrapper.find('.pdf-detail-layer canvas').exists()).toBe(false)
++      wrapper.unmount()
++    } finally {
++      vi.unstubAllGlobals()
++    }
 +  })
 +})
 diff --git a/web/src/components/settings/SettingsAboutBrand.vue b/web/src/components/settings/SettingsAboutBrand.vue
@@ -7290,16 +7568,19 @@ index 0000000000000000000000000000000000000000..651bb3e661e473b404dfa172a4628fc9
 +})
 diff --git a/web/src/utils/__tests__/pdfRenderBudget.test.ts b/web/src/utils/__tests__/pdfRenderBudget.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..658bd0f5a8392d7347f84f550fd66d361913e18a
+index 0000000000000000000000000000000000000000..cb3a65b7bfd1d1dff38bad955454f814e056b88e
 --- /dev/null
 +++ b/web/src/utils/__tests__/pdfRenderBudget.test.ts
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,75 @@
 +import { describe, expect, it } from 'vitest'
 +import {
 +  MAX_CANVAS_PIXELS_TOUCH,
 +  canvasOutputScale,
++  containsPdfRegion,
++  paddedPdfRegion,
 +  pickPagesToRelease,
 +  pinchPreviewTransform,
++  visiblePdfRegion,
 +} from '../pdfRenderBudget'
 +
 +describe('canvasOutputScale', () => {
@@ -7321,6 +7602,23 @@ index 0000000000000000000000000000000000000000..658bd0f5a8392d7347f84f550fd66d36
 +  it('falls back to 1 for a missing pixel ratio and tolerates empty pages', () => {
 +    expect(canvasOutputScale(100, 100, 0, MAX_CANVAS_PIXELS_TOUCH)).toBe(1)
 +    expect(canvasOutputScale(0, 0, 2, MAX_CANVAS_PIXELS_TOUCH)).toBe(2)
++  })
++
++  it('limits the backing-store edge even for a thin page under the pixel budget', () => {
++    expect(canvasOutputScale(500, 10_000, 1, MAX_CANVAS_PIXELS_TOUCH)).toBe(0.4096)
++  })
++})
++
++describe('PDF detail regions', () => {
++  it('clips both axes in page coordinates and leaves enough room for a small pan at full DPR', () => {
++    const page = { left: -1100, top: -400, right: 1900, bottom: 3800 }
++    const view = { left: 0, top: 0, right: 360, bottom: 700 }
++    const visible = visiblePdfRegion(page, view)!
++    expect(visible).toEqual({ left: 1100, top: 400, right: 1460, bottom: 1100 })
++    const padded = paddedPdfRegion(visible, 3000, 4200, 3.5, MAX_CANVAS_PIXELS_TOUCH)
++    expect(canvasOutputScale(padded.right - padded.left, padded.bottom - padded.top, 3.5, MAX_CANVAS_PIXELS_TOUCH)).toBe(3.5)
++    expect(containsPdfRegion(padded, { ...visible, right: visible.right + 20 })).toBe(true)
++    expect(visiblePdfRegion(page, { ...view, left: 2100, right: 2400 })).toBeNull()
 +  })
 +})
 +
@@ -7665,10 +7963,10 @@ index 0000000000000000000000000000000000000000..b9ab5f852c1347490f7483bca090c862
 +}
 diff --git a/web/src/utils/pdfRenderBudget.ts b/web/src/utils/pdfRenderBudget.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..7449fa95e827e978fb188332e1bc65b4b12e6418
+index 0000000000000000000000000000000000000000..5fd7fea4f345e450b9353c026eaf75c8a2feca61
 --- /dev/null
 +++ b/web/src/utils/pdfRenderBudget.ts
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,119 @@
 +/**
 + * Render budget for the PDF preview (PdfPreview.vue).
 + *
@@ -7687,6 +7985,7 @@ index 0000000000000000000000000000000000000000..7449fa95e827e978fb188332e1bc65b4
 +
 +/** Canvas pixel cap per page elsewhere (pdf.js viewer default, 32 MP). */
 +export const MAX_CANVAS_PIXELS = 2 ** 25
++export const MAX_CANVAS_EDGE = 4096
 +
 +/**
 + * Backing-store scale for a page drawn at `width` x `height` CSS pixels.
@@ -7698,8 +7997,49 @@ index 0000000000000000000000000000000000000000..7449fa95e827e978fb188332e1bc65b4
 +export function canvasOutputScale(width: number, height: number, dpr: number, maxPixels: number): number {
 +  const ratio = dpr > 0 ? dpr : 1
 +  const area = width * height
-+  if (!(area > 0) || area * ratio * ratio <= maxPixels) return ratio
-+  return Math.sqrt(maxPixels / area)
++  if (!(area > 0)) return ratio
++  return Math.min(ratio, Math.sqrt(maxPixels / area), MAX_CANVAS_EDGE / Math.max(width, height))
++}
++
++export interface PdfRegion {
++  left: number
++  top: number
++  right: number
++  bottom: number
++}
++
++export function visiblePdfRegion(page: PdfRegion, view: PdfRegion): PdfRegion | null {
++  const left = Math.max(0, Math.floor(view.left - page.left))
++  const top = Math.max(0, Math.floor(view.top - page.top))
++  const right = Math.min(page.right - page.left, Math.ceil(view.right - page.left))
++  const bottom = Math.min(page.bottom - page.top, Math.ceil(view.bottom - page.top))
++  return right > left && bottom > top ? { left, top, right, bottom } : null
++}
++
++export function containsPdfRegion(outer: PdfRegion, inner: PdfRegion): boolean {
++  return outer.left <= inner.left && outer.top <= inner.top &&
++    outer.right >= inner.right && outer.bottom >= inner.bottom
++}
++
++/** Leave room to pan and reduce the padding first if it would cost sharpness. */
++export function paddedPdfRegion(
++  visible: PdfRegion, width: number, height: number, dpr: number, maxPixels: number,
++): PdfRegion {
++  const viewWidth = visible.right - visible.left
++  const viewHeight = visible.bottom - visible.top
++  const growth = Math.min(
++    1.4,
++    Math.sqrt(maxPixels / (viewWidth * viewHeight)) / dpr,
++    MAX_CANVAS_EDGE / (Math.max(viewWidth, viewHeight) * dpr),
++  )
++  const padX = Math.max(0, Math.floor(viewWidth * (growth - 1) / 2))
++  const padY = Math.max(0, Math.floor(viewHeight * (growth - 1) / 2))
++  return {
++    left: Math.max(0, visible.left - padX),
++    top: Math.max(0, visible.top - padY),
++    right: Math.min(width, visible.right + padX),
++    bottom: Math.min(height, visible.bottom + padY),
++  }
 +}
 +
 +/**
