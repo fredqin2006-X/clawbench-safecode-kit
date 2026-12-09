@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
-$tag = 'v0.152.0'
-$commit = '90fb6dc58af1130de594333b1d0e1bffca837012'
-$version = 'v0.152.0-safecode-kit.2'
-$apkSHA256 = '24059df4ee1c2dd35e0e09f975c1ec0944d1574ddc7b910c750e5b52fb03d26e'
+$tag = 'v0.153.0'
+$commit = 'f60a624675b3eb6ae15610f85c26bc81a50d4fcc'
+$version = 'v0.153.0-safecode-kit.1'
+$apkSHA256 = '22e581918fb022c336f5548325f18c32232a39a99ad2eabf75410535aef21ebd'
 $buildRoot = Join-Path $PSScriptRoot '.build'
 $source = Join-Path $buildRoot ('clawbench-' + [guid]::NewGuid().ToString('N'))
 $output = Join-Path $PSScriptRoot 'bin'

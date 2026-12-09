@@ -4,6 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installGatewayCancellation } from './gateway-cancel.mjs';
 import { installGatewaySteering } from './gateway-steering.mjs';
+import { installManagedSteering } from './managed-steering.mjs';
+import { installNativeBlocks } from './gateway-native-blocks.mjs';
+import { startPermissionRelay, trackPermissionModes } from './acp-permission-relay.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const desktopPolicy = String.raw`HKCU\Software\Policies\Claude`;
@@ -48,6 +51,8 @@ try {
   Object.assign(process.env, {
     ANTHROPIC_BASE_URL: gateway.href.replace(/\/$/, ''),
     ANTHROPIC_AUTH_TOKEN: token,
+    // The Safe Code desktop relay forwards this header to its gateway.
+    ANTHROPIC_CUSTOM_HEADERS: 'anthropic-version: 2023-06-01; safecode-acp',
     ANTHROPIC_MODEL: 'opus',
     CLAUDE_CONFIG_DIR: configDir,
     CLAUDE_AGENT_ACP_PROTOCOL: 'v1',
@@ -68,9 +73,19 @@ SessionTitles.prototype.onPromptQueued = function () {};
 SessionTitles.prototype.canRequest = function () { return false; };
 
 const { ClaudeAcpAgent } = await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/v1/acp-agent.js');
+const { AcpToolCallRenderer } = await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/tool-calls/renderer.js');
+const { compactionToolCall } = await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/tool-calls/reporters/compaction.js');
+installNativeBlocks(AcpToolCallRenderer, ClaudeAcpAgent, compactionToolCall);
+const sdkRelay = await startPermissionRelay(process.env.ANTHROPIC_BASE_URL, process.env.ANTHROPIC_AUTH_TOKEN,
+  trackPermissionModes(ClaudeAcpAgent.prototype));
 installGatewaySteering(ClaudeAcpAgent.prototype, {
   baseUrl: process.env.ANTHROPIC_BASE_URL,
   token: process.env.ANTHROPIC_AUTH_TOKEN,
 });
 installGatewayCancellation(ClaudeAcpAgent.prototype);
+installManagedSteering(ClaudeAcpAgent.prototype, {
+  baseUrl: process.env.ANTHROPIC_BASE_URL, token: process.env.ANTHROPIC_AUTH_TOKEN,
+});
+process.env.ANTHROPIC_BASE_URL = sdkRelay.baseUrl;
+process.env.ANTHROPIC_AUTH_TOKEN = sdkRelay.token;
 await import('./node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js');

@@ -1,0 +1,591 @@
+diff --git a/src/SafeCode.Core/Remote/desktop_gateway.py b/src/SafeCode.Core/Remote/desktop_gateway.py
+index acea08294ad3e3c56c89155b93dd7767e550a224..1ac6964916a3a517a7bccefc4abe45cbd033b450 100644
+--- a/src/SafeCode.Core/Remote/desktop_gateway.py
++++ b/src/SafeCode.Core/Remote/desktop_gateway.py
+@@ -180,6 +180,13 @@ def model_catalog(rows, home, *, include_options=False):
+ REQUEST_DIAGNOSTIC = ContextVar('request_diagnostic', default=None)
+ DIAGNOSTIC_HEADER = 'X-SafeCode-Gateway-Diagnostic'
+ DESKTOP_STOP_PATH = '/v1/cloudcli/desktop-stop'
++ACP_STEER_QUERY = 'safecode_acp=steer'
++ACP_STEER_MAX_BYTES = 256 * 1024
++ACP_COMPAT_VERSION_HEADER = '2023-06-01; safecode-acp'
++SDK_STREAM_RESUME = (
++    'Your response above was cut off mid-stream. Resume directly from where it stops '
++    '\u2014 no apology, no recap. If none of it survived, answer the request from the start.'
++)
+ DESKTOP_TURN_HEADER = 'X-SafeCode-Desktop-Turn'
+ REJECTION_TYPES = frozenset((
+     'invalid_request_error', 'authentication_error', 'billing_error', 'permission_error',
+@@ -1041,6 +1048,77 @@ def desktop_assistant_text(message):
+     return ''.join(item['text'] for item in visible)
+ 
+ 
++def sdk_stream_resume_notice(message):
++    if not isinstance(message, dict) or message.get('role') != 'user':
++        return False
++    text = message.get('content')
++    if isinstance(text, list):
++        if len(text) != 1 or not isinstance(text[0], dict) or text[0].get('type') != 'text':
++            return False
++        text = text[0].get('text')
++    if not isinstance(text, str):
++        return False
++    match = SYSTEM_REMINDER.fullmatch(text.strip())
++    return bool(match and match[0][len('<system-reminder>'):-len('</system-reminder>')].strip()
++                == SDK_STREAM_RESUME)
++
++
++def sdk_resume_history(data):
++    messages = data.get('messages')
++    if (not isinstance(messages, list) or len(messages) < 2
++            or any(not isinstance(row, dict) or row.get('role') not in ('user', 'assistant', 'system')
++                   for row in messages)):
++        return None
++    visible = [row for row in messages if row['role'] != 'system']
++    return visible[:-1] if len(visible) >= 2 and sdk_stream_resume_notice(visible[-1]) else None
++
++
++def fold_sdk_resumed_history(messages):
++    folded = []
++    changed = False
++    for message in messages:
++        if (len(folded) >= 2 and folded[-2]['role'] == 'assistant'
++                and message['role'] == 'assistant' and sdk_stream_resume_notice(folded[-1])):
++            folded.pop()
++            previous = folded.pop()
++            folded.append({'role': 'assistant', 'content': [
++                *blocks(previous['content']), *blocks(message['content'])]})
++            changed = True
++        else:
++            folded.append(message)
++    return folded if changed else messages
++
++
++def sdk_resume_cursor(content, partial):
++    if not partial:
++        return (0, 0)
++    offset = 0
++    for index, block in enumerate(content):
++        if block['type'] in ('thinking', 'redacted_thinking') or gateway_activity_block(block):
++            continue
++        if block['type'] != 'text':
++            return None
++        text = block['text']
++        seen = partial[offset:offset+len(text)]
++        if not text.startswith(seen):
++            return None
++        offset += len(seen)
++        if offset == len(partial):
++            return (index, len(seen))
++    return None
++
++
++def content_after_cursor(content, cursor):
++    index, offset = cursor
++    tail = content[index:]
++    if tail and offset:
++        block = tail[0]
++        kind = block['type']
++        remainder = block[kind][offset:]
++        tail = [{**block, kind: remainder}, *tail[1:]] if remainder else tail[1:]
++    return tail
++
++
+ def split_desktop_interruptions(messages):
+     """Restore the turn boundaries lost when Desktop coalesces consecutive user messages."""
+     result, stopped, interrupted_replies = [], set(), set()
+@@ -2249,10 +2327,11 @@ class CloudCliSideProgress(CloudCliProgress):
+         pass
+ 
+ 
+-def cloudcli_events(response, progress, expected_session=None, *, transport_socket=None):
++def cloudcli_events(response, progress, expected_session=None, *, transport_socket=None, continue_chat=None):
+     """Consume CloudCLI's one-line data events and require successful termination."""
+     lines = total = 0
+     usage = dict.fromkeys(CLOUDCLI_USAGE_FIELDS, 0)
++    prior_usage = Counter()
+     complete = False
+     possible_error = None
+     # Bound an unacknowledged dispatch. After a session is confirmed, the
+@@ -2359,7 +2438,18 @@ def cloudcli_events(response, progress, expected_session=None, *, transport_sock
+                     raise CloudCliError('CloudCLI 尚未确认桌面端提交的答复。', 409)
+                 if possible_error is not None:
+                     progress.feed(possible_error)
+-                return progress.session, progress.finish(usage), usage
++                    possible_error = None
++                if continue_chat is not None:
++                    continuation = continue_chat(response)
++                    if continuation is not None:
++                        prior_usage.update(usage)
++                        usage = dict.fromkeys(CLOUDCLI_USAGE_FIELDS, 0)
++                        response = continuation
++                        complete = False
++                        deadline = time.monotonic() + CLOUDCLI_START_TIMEOUT
++                        continue
++                totals = {key: value + prior_usage[key] for key, value in usage.items()}
++                return progress.session, progress.finish(totals), totals
+             break
+         if progress.awaiting_decision and event.get('requestId') == progress.awaiting_decision:
+             if kind == 'permission_cancelled':
+@@ -2421,6 +2511,7 @@ class CloudCliSocketEvents:
+         self.background_state = background_state
+         self.progress = progress
+         self.following = False
++        self.followup_drained = False
+         self.quiet_since = None
+         self.background_history = None
+         self.followup_texts = Counter()
+@@ -2492,6 +2583,7 @@ class CloudCliSocketEvents:
+                                 self.progress.write('\n\n')
+                             self.progress.assistant({'content':value,'model':row.get('model')},None)
+                 self.progress.followup_cutoff = None
++                self.followup_drained = True
+             except CloudCliError:
+                 # Preserve the foreground checkpoint for launch-time recovery.
+                 pass
+@@ -2611,6 +2703,7 @@ class CloudCliStopWatch:
+         self.backend = backend
+         self.progress = progress
+         self.dispatch_ms = dispatch_ms
++        self.meter_dispatch_ms = dispatch_ms
+         self.can_abort = bool(backend.config.get('desktopQuestions'))
+         self.finished = threading.Event()
+         self.lock = threading.Lock()
+@@ -2628,8 +2721,9 @@ class CloudCliStopWatch:
+     def inactive(self, stream):
+         return self.finished.is_set() or self.progress.stream is not stream
+ 
+-    def find_run(self):
+-        started = self.backend.running_since(self.session)
++    def find_run(self, *, interruptible=True):
++        started = (self.backend.running_since(self.session) if interruptible
++                   else self.backend.running_since(self.session, interruptible=False, timeout=2))
+         return started if started is not None and self.dispatch_ms <= started <= self.opened_ms else None
+ 
+     def watch(self):
+@@ -2660,7 +2754,7 @@ class CloudCliStopWatch:
+         if self.progress.live_usage is None or self.session is None:
+             return False
+         try:
+-            return self.progress.live_usage.poll(self.session, self.dispatch_ms)
++            return self.progress.live_usage.poll(self.session, self.meter_dispatch_ms)
+         except (OSError, sqlite3.Error):
+             try:
+                 meter = self.progress.live_usage
+@@ -2802,6 +2896,9 @@ class ActiveCloudCliTurn:
+         self.desktop_turn_id = None
+         self.steer_lock = threading.Lock()
+         self.steers = {}
++        self.acp_steers = {}
++        self.acp_after_background = None
++        self.acp_steering_closed = False
+ 
+     def complete(self, response=None, error=None):
+         with self.changed:
+@@ -2848,8 +2945,8 @@ class ActiveCloudCliTurn:
+             return [('steer:'+message_id, receipt, receipt.after(response))
+                     for message_id, receipt in self.steers.items() if receipt is not None]
+ 
+-    def resume(self, stream, receipt=None):
+-        index, offset = receipt.cursor if receipt is not None else (0, 0)
++    def resume(self, stream, receipt=None, *, sdk_cursor=None):
++        index, offset = receipt.cursor if receipt is not None else sdk_cursor or (0, 0)
+         with self.changed:
+             if self.reader is not None and not self.reader.disconnected():
+                 raise CloudCliError('此会话已有桌面连接正在恢复。', 409)
+@@ -2885,6 +2982,8 @@ class ActiveCloudCliTurn:
+                 if response is not None:
+                     if receipt is not None:
+                         response = receipt.after(response)
++                    elif sdk_cursor is not None:
++                        response = {**response, 'content': content_after_cursor(response['content'], sdk_cursor)}
+                     return {**response, 'id': stream.message_id} if stream.started else response
+                 stream.queue_ping()
+             raise ConnectionAbortedError('恢复 CloudCLI 对话时桌面客户端已断开。')
+@@ -4131,21 +4230,49 @@ class CloudCliBackend:
+                     command.update(type='chat.edit-send', anchorId=edit[0])
+                 ws.send(json.dumps(command, ensure_ascii=False))
+                 diagnostic(stage='cloudcli_response')
+-                source = CloudCliSocketEvents(ws, session, time.monotonic()+90 if text_only else None, progress=progress)
+-                if not text_only:
+-                    def startup_active():
+-                        try:
+-                            started = self.running_since(session, interruptible=False, timeout=1)
+-                            return started is not None and started >= dispatch_ms
+-                        except CloudCliError:
+-                            return False
+-                    source.startup_active = startup_active
+-                if not text_only and progress.stream is not None:
+-                    source.background_state = lambda: self.background_active(session, following=source.following)
+-                    source.background_history = lambda cutoff: self.read_followup_history(session,int(cutoff*1000))
++                def chat_source(sent_at):
++                    events = CloudCliSocketEvents(ws, session, time.monotonic()+90 if text_only else None,
++                                                 progress=progress)
++                    if not text_only:
++                        def startup_active():
++                            try:
++                                started = self.running_since(session, interruptible=False, timeout=1)
++                                return started is not None and started >= sent_at
++                            except CloudCliError:
++                                return False
++                        events.startup_active = startup_active
++                    if not text_only and progress.stream is not None:
++                        events.background_state = lambda: self.background_active(session, following=events.following)
++                        events.background_history = lambda cutoff: self.read_followup_history(session, int(cutoff*1000))
++                    return events
++
++                def continue_chat(events):
++                    instruction = self.take_acp_after_background(progress, events, session)
++                    if instruction is None:
++                        return None
++                    if progress.stop_requested.is_set() or (
++                            progress.client_detached.is_set() and not progress.has_reader()):
++                        progress.notice('Unable to continue the queued instruction in the original turn')
++                        return None
++                    sent_at = int(time.time()*1000)
++                    observer = progress.turn_watch
++                    with observer.lock:
++                        observer.dispatch_ms = sent_at
++                        observer.opened_ms = sent_at
++                        observer.started_at = None
++                    progress.dispatch_ms = sent_at
++                    progress.forwarded_text = instruction
++                    ws.settimeout(4)
++                    ws.send(json.dumps({'type': 'chat.send', 'sessionId': session, 'content': instruction,
++                                        'options': {**options, 'attachments': []}}, ensure_ascii=False))
++                    progress.tasks.clear()
++                    progress.write('\n\n')
++                    return chat_source(sent_at)
++
++                source = chat_source(dispatch_ms)
+                 try:
+                     with self.observe_turn(progress, dispatch_ms):
+-                        return (yield from cloudcli_events(source, progress, session))
++                        return (yield from cloudcli_events(source, progress, session, continue_chat=continue_chat))
+                 finally:
+                     if text_only and not source.complete and not progress.stopping.is_set():
+                         with suppress(OSError, websocket_error):
+@@ -5185,8 +5312,13 @@ class CloudCliBackend:
+         scope = conversation_scope(data, session_header)
+         if not scope:
+             return None
++        namespace = self.identity+':'+scope
+         with self.active_lock:
+-            turn = self.active_conversations.get(self.identity+':'+scope)
++            turn = self.active_conversations.get(namespace)
++        history = sdk_resume_history(data)
++        if history is not None:
++            return self.resume_sdk_stream(data, history, turn, namespace, stream, context_1m,
++                                          authorize, permission_mode)
+         if turn is None or turn.progress is None or not turn.progress.dispatched or turn.stop_requested.is_set():
+             return None
+         original = turn.progress.stream
+@@ -5203,6 +5335,71 @@ class CloudCliBackend:
+         diagnostic(stage='session_route')
+         return turn.resume(stream)
+ 
++    def resume_sdk_stream(self, data, history, turn, namespace, stream, context_1m, authorize, permission_mode):
++        if not isinstance(data.get('model'), str) or not history:
++            raise CloudCliError('Invalid CloudCLI stream continuation', 400)
++        partial = ''
++        history = fold_sdk_resumed_history(history)
++        if history[-1]['role'] == 'assistant':
++            partial = desktop_assistant_text(history[-1])
++            history = history[:-1]
++        if partial is None or not history or history[-1]['role'] != 'user':
++            raise CloudCliError('No verified CloudCLI turn to resume', 409)
++        history, _, _, _ = split_desktop_interruptions(without_desktop_model_commands(split_compact_followup(history)))
++        if not history or history[-1]['role'] != 'user':
++            raise CloudCliError('No verified CloudCLI turn to resume', 409)
++        checkpoint = history_signature(history, 'cloudcli')
++        effort = data.get('output_config')
++        effort = effort.get('effort') if isinstance(effort, dict) else None
++        if effort not in (None, 'default') and (not isinstance(effort, str) or effort not in CLOUDCLI_EFFORTS):
++            raise CloudCliError('Unsupported Claude effort', 400)
++        model, _ = self.resolve_model(data['model'], context_1m, effort)
++        mode = desktop_permission_mode(data, permission_mode)
++        if authorize is not None:
++            authorize(model)
++        diagnostic(stage='session_route')
++
++        if turn is not None:
++            progress = turn.progress
++            if (progress is None or not progress.dispatched or turn.stop_requested.is_set()
++                    or progress.model != model or turn.history != checkpoint):
++                raise CloudCliError('No verified CloudCLI turn to resume', 409)
++            if mode is not None and mode != getattr(progress, 'permission_mode', None):
++                raise CloudCliError('CloudCLI stream permission mode changed', 409,
++                                    route_reason='permission_mode_in_flight')
++            original = progress.stream
++            with turn.changed:
++                if (turn.response is None and not turn.client_detached.is_set()
++                        and (original is None or not original.disconnected())):
++                    raise CloudCliError('The original CloudCLI stream is still connected', 409)
++                cursor = sdk_resume_cursor(turn.parts, partial)
++                if cursor is None:
++                    raise CloudCliError('The partial reply does not match the active CloudCLI turn', 409)
++                if not turn.client_detached.is_set():
++                    turn.detached_at = turn.cursor()
++                    turn.client_detached.set()
++            return turn.resume(stream, sdk_cursor=cursor)
++
++        with closing(sqlite3.connect(self.path)) as db:
++            row = db.execute(
++                'SELECT s.session, r.reply FROM desktop_resume_receipts d '
++                'JOIN requests r ON r.identity=d.request AND r.scope=d.scope '
++                'JOIN session_state s ON s.scope=d.scope AND s.session=d.session '
++                'WHERE d.scope=? AND s.model=? AND r.reply IS NOT NULL '
++                'AND NOT EXISTS (SELECT 1 FROM requests n WHERE n.scope=r.scope AND n.created>r.created)',
++                (namespace, model)).fetchone()
++            if row:
++                session, serialized = row
++                reply = json.loads(serialized)
++                if reply.get('model') == data['model'] and reply.get('stop_reason') == 'end_turn':
++                    confirmed = history_signature([*history, reply], 'cloudcli')
++                    if db.execute('SELECT 1 FROM sessions WHERE scope=? AND session=? AND history=?',
++                                  (namespace, session, confirmed)).fetchone():
++                        cursor = sdk_resume_cursor(reply['content'], partial)
++                        if cursor is not None:
++                            return {**reply, 'content': content_after_cursor(reply['content'], cursor)}
++        raise CloudCliError('No verified CloudCLI result to resume', 409)
++
+     def stop_desktop_turn(self, turn_id):
+         with self.active_lock:
+             matches = [turn for turn in self.active_conversations.values() if turn.desktop_turn_id == turn_id]
+@@ -5231,6 +5428,66 @@ class CloudCliBackend:
+             raise CloudCliError('请使用原任务的模型重试这条引导。', 409)
+         return reply
+ 
++    def steer_acp(self, manager, data, session_header, authorize=None):
++        scope = conversation_scope({}, session_header)
++        if not isinstance(data, dict):
++            raise CloudCliError('Invalid ACP steer request', 400)
++        text = data.get('content')
++        try:
++            message_id = str(uuid.UUID(data.get('messageId')))
++        except (TypeError, ValueError, AttributeError):
++            raise CloudCliError('Invalid ACP steer message ID', 400) from None
++        if not scope or not isinstance(text, str) or not text.strip():
++            raise CloudCliError('ACP steering requires a session and instruction', 400)
++        if not self.config.get('desktopQuestions'):
++            return False
++        namespace = self.identity+':'+scope
++        with self.active_lock:
++            turn = self.active_conversations.get(namespace)
++        progress = turn.progress if turn is not None else None
++        observer = progress.turn_watch if progress is not None else None
++        if observer is None or not progress.session:
++            return False
++        if authorize is not None:
++            authorize(progress.model)
++        with turn.steer_lock:
++            if message_id in turn.acp_steers:
++                if turn.acp_steers[message_id]:
++                    return True
++                raise CloudCliError('CloudCLI did not confirm the ACP steer', 503)
++            if turn.acp_steering_closed or turn.stop_requested.is_set() or observer.finished.is_set():
++                return False
++            if manager.review_prompt is not None:
++                text = manager.review_prompt(text)
++            if turn.stop_requested.is_set() or observer.finished.is_set():
++                return False
++            if progress.followup_cutoff is None:
++                accepted = self.send_steer(turn, observer, namespace, message_id, text, acp=True)
++            elif turn.acp_after_background is None:
++                turn.acp_after_background = text
++                accepted = True
++            else:
++                accepted = False
++            if accepted:
++                turn.acp_steers[message_id] = True
++            return accepted
++
++    def take_acp_after_background(self, progress, events, session):
++        turn = progress.resume_turn
++        if turn is None:
++            return None
++        with turn.steer_lock:
++            turn.acp_steering_closed = True
++            text, turn.acp_after_background = turn.acp_after_background, None
++        if text is None:
++            return None
++        if (events.followup_drained and not turn.stop_requested.is_set()
++                and self.background_active(session, following=True) is False
++                and not turn.stop_requested.is_set()):
++            return text
++        progress.notice('Unable to continue the queued instruction in the original turn')
++        return None
++
+     def steer_active(self, manager, data, *, session_header=None, stream=None, context_1m=False,
+                      authorize=None, permission_mode=None):
+         if not getattr(stream, 'desktop_turn_id', None) or not stream.send_events:
+@@ -5307,23 +5564,28 @@ class CloudCliBackend:
+                 raise CloudCliError('CloudCLI 未确认是否收到这条引导消息。', 503)
+         return turn.resume(stream, receipt) if receipt.cursor is not None else receipt.reply
+ 
+-    def send_steer(self, turn, observer, namespace, message_id, text):
+-        started = observer.started_at or observer.find_run()
++    def send_steer(self, turn, observer, namespace, message_id, text, *, acp=False):
++        started = (observer.find_run(interruptible=False) if acp
++                   else observer.started_at or observer.find_run())
+         if started is None or observer.finished.is_set() or turn.stop_requested.is_set():
+             return False
+         session = turn.progress.session
+         connect, websocket_error = cloudcli_websocket()
+         try:
+             with closing(self.web_socket(connect, timeout=4)) as ws:
+-                if (observer.finished.is_set() or turn.stop_requested.is_set()
+-                        or self.running_since(session) != started):
++                current = (self.running_since(session, interruptible=False, timeout=2) if acp
++                           else self.running_since(session))
++                if observer.finished.is_set() or turn.stop_requested.is_set() or current != started:
+                     return False
+                 identity = 'steer:'+message_id
+-                with closing(sqlite3.connect(self.path)) as db, db:
+-                    if not db.execute('INSERT OR IGNORE INTO requests VALUES (?,?,NULL,?)',
+-                                      (identity, namespace, time.time())).rowcount:
+-                        raise CloudCliError('这条引导已经提交，暂时无法恢复结果。', 503)
+-                turn.steers[message_id] = None
++                if acp:
++                    turn.acp_steers[message_id] = False
++                else:
++                    with closing(sqlite3.connect(self.path)) as db, db:
++                        if not db.execute('INSERT OR IGNORE INTO requests VALUES (?,?,NULL,?)',
++                                          (identity, namespace, time.time())).rowcount:
++                            raise CloudCliError('这条引导已经提交，暂时无法恢复结果。', 503)
++                    turn.steers[message_id] = None
+                 ws.send(json.dumps({'type': 'chat.steer', 'sessionId': session, 'messageId': message_id,
+                                     'content': text}, ensure_ascii=False))
+                 deadline = time.monotonic()+4
+@@ -5335,9 +5597,12 @@ class CloudCliBackend:
+                     if event.get('kind') == 'chat_steer_accepted':
+                         return True
+                     if event.get('kind') == 'protocol_error':
+-                        with closing(sqlite3.connect(self.path)) as db, db:
+-                            db.execute('DELETE FROM requests WHERE identity=?', (identity,))
+-                        del turn.steers[message_id]
++                        if acp:
++                            del turn.acp_steers[message_id]
++                        else:
++                            with closing(sqlite3.connect(self.path)) as db, db:
++                                db.execute('DELETE FROM requests WHERE identity=?', (identity,))
++                            del turn.steers[message_id]
+                         return False
+         except (OSError, ValueError, AttributeError, websocket_error):
+             pass
+@@ -5410,6 +5675,7 @@ class CloudCliBackend:
+         legacy_prefix = None
+         if scope:
+             visible = without_desktop_model_commands(split_compact_followup(messages))
++            visible = fold_sdk_resumed_history(visible)
+             if visible is not messages:
+                 legacy_prefix = history_signature(messages[:-1], 'cloudcli')
+             messages, interrupted_prefixes, partial_history, stopped_requests = split_desktop_interruptions(visible)
+@@ -6586,6 +6852,10 @@ class Handler(BaseHTTPRequestHandler):
+         backend = manager.cloudcli if manager is not None else None
+         return self.reply(200, {'stopping': bool(backend and backend.stop_desktop_turn(turn_id))})
+ 
++    def execute_acp_steer(self, data, session_header):
++        backend = self.manager.cloudcli
++        return bool(backend and backend.steer_acp(self.manager, data, session_header))
++
+     def handle_messages(self):
+         self.close_connection = True
+         if not self.authorized():return self.reply(401, {'error': {'type': 'authentication_error', 'message': '请提供本机桥接的访问凭据。'}})
+@@ -6593,7 +6863,8 @@ class Handler(BaseHTTPRequestHandler):
+             self.reply(200, {'ok': True})
+             threading.Thread(target=self.server.shutdown, daemon=True).start()
+             return
+-        path = self.path.partition('?')[0]
++        path, _, query = self.path.partition('?')
++        acp_steer = path == MESSAGES_PATH and query == ACP_STEER_QUERY
+         if path == DESKTOP_STOP_PATH:
+             return self.desktop_stop(self.manager)
+         if path not in (MESSAGES_PATH, COUNT_TOKENS_PATH):
+@@ -6603,12 +6874,16 @@ class Handler(BaseHTTPRequestHandler):
+             diagnostic(stage='request_decode')
+             if self.headers.get('Transfer-Encoding'):raise GatewayError('请求缺少 Content-Length。', 400)
+             length = int(self.headers.get('Content-Length', '0'))
+-            if not 0 < length <= MAX_MESSAGES_REQUEST:
+-                raise GatewayError('消息请求为空或超过 64 MiB 限制。', 413)
++            limit = ACP_STEER_MAX_BYTES if acp_steer else MAX_MESSAGES_REQUEST
++            if not 0 < length <= limit:
++                raise GatewayError('消息请求为空或超过大小限制。', 413)
+             self.connection.settimeout(30)
+             diagnostic(requestBytes=length)
+             data = json.loads(self.rfile.read(length))
+             diagnostic(stage='gateway_validation')
++            if acp_steer:
++                injected = self.execute_acp_steer(data, self.headers.get('x-claude-code-session-id'))
++                return self.reply(200, {'injected': injected})
+             if isinstance(data, dict):
+                 for field, name in (('messages', 'messageCount'), ('tools', 'toolCount')):
+                     if isinstance(data.get(field), list):
+diff --git a/tools/desktop-api/server.py b/tools/desktop-api/server.py
+index 725da4358c06d8c940f7a17baaeae7642c00bfeb..68ee1a20d6ab51c94e0ee7843ab7cb7a99785d9d 100644
+--- a/tools/desktop-api/server.py
++++ b/tools/desktop-api/server.py
+@@ -28,8 +28,8 @@ from urllib.parse import urlsplit
+ 
+ from claude_usage import read_subscription
+ from desktop_gateway import CLOUDCLI_MODEL_ID, CLOUDCLI_REQUIRED, COUNT_TOKENS_PATH, MAX_MESSAGES_REQUEST, MESSAGES_PATH, CloudCliBackend, CloudCliError, GatewayError, Handler, Manager, diagnostic, gateway_error_text, load_cloudcli_config, binding_directory
+-from desktop_gateway import (CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
+-                             DESKTOP_PERMISSION_MODES, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent)
++from desktop_gateway import (ACP_COMPAT_VERSION_HEADER, CloudCliKeyRejected, CloudCliWebAuthorizationError, DESKTOP_STOP_PATH,
++                             DESKTOP_PERMISSION_MODES, desktop_permission_mode, desktop_side_question, IMPORTED_SESSION_NAMESPACE, IMPORTED_SESSIONS_FILE, cloudcli_requires_loopback, verify_cloudcli_agent, sdk_resume_history)
+ from device_bridge import (DeviceAlreadyBound, DeviceError, DeviceOffline, Devices, OwnerHosts, SSH_DEVICE,
+                            paired_device, listed_devices, pairing_lock, read_json, device_service_problem)
+ from management import ANALYTICS_RANGES, KEY_ID, TOKEN_FIELDS, Capacity, KeyRegistry, RequestQueue, peer_disconnected, read_admin_line, send_admin
+@@ -638,13 +638,29 @@ class PublicHandler(Handler):
+                 'stop_reason': 'end_turn', 'stop_sequence': None,
+                 'usage': {'input_tokens': 0, 'output_tokens': 0}}
+ 
++    def authorize_active_turn(self, model):
++        self.verify_admitted_device()
++        self.check_model(model)
++        if self.server.registry.balance_exhausted(self.digest):
++            raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
++
++    def execute_acp_steer(self, data, session_header):
++        manager = self.server.account(self.digest, self.platform, self.device, create=False)
++        if manager is None or manager.cloudcli is None:
++            return False
++        return manager.cloudcli.steer_acp(manager, data, session_header, authorize=self.authorize_active_turn)
++
+     def execute_message(self, data, **options):
+         if not isinstance(data,dict):
+             raise GatewayError('消息请求格式无效。',400)
+         if getattr(self, 'desktop_permission', None) is not None:
+             if not options.get('session_header'):
+                 raise GatewayError('切换权限模式时需要提供桌面会话 ID。', 400)
+-            options['permission_mode'] = self.desktop_permission
++            permission = self.desktop_permission
++            if (permission == 'native' and self.headers.get('anthropic-version') == ACP_COMPAT_VERSION_HEADER
++                    and desktop_permission_mode(data, permission) is None):
++                permission = 'default'
++            options['permission_mode'] = permission
+         requested = data.get('model')
+         model = requested if isinstance(requested, str) and CLOUDCLI_MODEL_ID.fullmatch(requested) else 'unknown'
+         enqueued = time.monotonic()
+@@ -656,16 +672,14 @@ class PublicHandler(Handler):
+             if self.server.registry.balance_exhausted(self.digest):
+                 raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
+             manager = self.server.account(self.digest, self.platform, self.device, create=False)
++            if manager is None and stream is not None and sdk_resume_history(data) is not None:
++                self.verify_admitted_device()
++                manager = self.manager
+             if manager is not None and manager.cloudcli is not None and desktop_side_question(data) is None:
+-                def authorize_resume(resolved_model):
+-                    self.verify_admitted_device()
+-                    self.check_model(resolved_model)
+-                    if self.server.registry.balance_exhausted(self.digest):
+-                        raise CloudCliError('余额不足。', 402, route_reason='balance_exhausted')
+-                resumed = manager.cloudcli.resume_active(data, authorize=authorize_resume, **options)
++                resumed = manager.cloudcli.resume_active(data, authorize=self.authorize_active_turn, **options)
+                 if resumed is not None:
+                     return resumed
+-                steered = manager.cloudcli.steer_active(manager, data, authorize=authorize_resume, **options)
++                steered = manager.cloudcli.steer_active(manager, data, authorize=self.authorize_active_turn, **options)
+                 if steered is not None:
+                     return steered
+                 manager.cloudcli.request_previous_stop(data, options.get('session_header'))

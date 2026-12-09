@@ -35,11 +35,29 @@ node C:/Tools/ClawBench-SafeCode-Kit/acp/launch.mjs
 
 Safe Code 网关 revision 68 使用对应的[插话补丁](patches/safecode-gateway-revision-68-acp-steering.patch)。前台 Bash 等工具运行时，CloudCLI 在工具调用边界接收插话。前台回合已经结束但后台任务仍在运行时，网关接收一条待续接的插话，等后台任务及其输出结束后在同一 CloudCLI 会话处理。网关按版本更新后需要重新检查补丁是否仍在。可用 `python -B tests/test_gateway_steering.py /path/to/desktop_gateway.py` 运行模拟回归。
 
+Safe Code `v0.4.44`（revision 89）使用 [revision 89 兼容补丁](patches/safecode-gateway-revision-89-acp.patch)。
+补丁基于官方标签 `v0.4.44`，在 Safe Code 源码根目录先运行 `git apply --check` 检查。部署时更新公网网关的
+`tools/desktop-api/server.py` 和 `src/SafeCode.Core/Remote/desktop_gateway.py` 两个文件。Windows 端需使用本项目更新后的 `acp` 启动器。
+该组合恢复轮中插话和 SDK 断流续接，并在 ACP 请求没有提供权限模式时使用 `default`。原生插话和显式权限模式需要 CloudCLI 网页授权。
+
+Safe Code `v0.4.45`（revision 91）使用 [revision 91 兼容补丁](patches/safecode-gateway-revision-91-acp.patch)。
+它基于官方 `v0.4.45` 标签，使用相同的两个网关文件和 ACP 启动器。在对应源码目录用 `git apply --check` 确认版本匹配。
+
+Safe Code `v0.4.47`（revision 93）使用 [revision 93 兼容补丁](patches/safecode-gateway-revision-93-acp.patch)。
+补丁适用于官方 `v0.4.47` 标签，保留该版的设备配对和会话恢复规则。
+轮中插话还依赖 VPS 上的 CloudCLI 提供 `chat.steer` 和 `chat_steer_accepted`。Safe Code `v0.4.47` 的全新安装默认使用缺少该协议的 `1.37.7`，应将 CloudCLI 锁定到已验证的 `1.37.11`。重装后核对运行中的版本及 npm 锁文件。
+
+Safe Code `v0.4.48`（revision 94）使用 [revision 94 兼容补丁](patches/safecode-gateway-revision-94-acp.patch)。
+在官方 `v0.4.48` 源码目录用 `git apply --check` 确认版本匹配，部署上述两个网关文件并配合支持插话协议的 CloudCLI。
+此组合保留新版 SDK 标题请求、工具进度和 Token 计数提示，以及 ClawBench ACP 的权限默认值、插话和断流续接。
+配合 ClawBench `v0.152.0-safecode-kit.3` 和随附 ACP 适配器，点击插话后会立即收到本地回执。停止当前回复时，网关按 CloudCLI 的消息 ID 核对已读状态，未读插话在原会话续发一次。Claude Safe Code 首轮先显示 1,000,000 tokens 的上下文窗口，收到 CloudCLI 的有效用量后采用实际窗口。
+ClawBench 仍使用首条消息生成本地标题。
+
 ## 凭据与源码
 
 ACP 每次启动从本机 Claude 策略读取 Safe Code 回环中继地址和凭据。项目里没有 API Key、机器配置、会话记录或数据库。发布包不预装 Claude SDK，首次运行通过 npm 安装。
 
-本项目使用 ClawBench v0.152.0 的固定源码和 [可审阅补丁](patches/clawbench-v0.152.0.patch)。Windows x64 源码构建需要 Git、Node.js 24 LTS 和 Go 1.25 或更新版本。
+本项目使用 ClawBench v0.153.0 的固定源码和[可审阅补丁](patches/clawbench-v0.153.0.patch)。Windows x64 源码构建需要 Git、Node.js 24 LTS 和 Go 1.25 或更新版本。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1

@@ -21,6 +21,19 @@ index 6452cb5d5..a75688b4b 100644
  		return nil
  	}
  
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index d35cb5cc9..88e859b1a 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -1700,7 +1700,7 @@ func main() { //nolint:gocognit,gocyclo // complex startup orchestration
+ 			hub.EmitLiveRunStateToClient(clientID, sessionID)
+ 		}
+ 	}
+-	ws.OnCancelSession = service.CancelSession
++	ws.OnCancelSession = service.StopInteractiveSession
+ 	ws.OnPermissionRespond = service.RespondPermission
+ 
+ 	// Inject DB context state usage fallback into StreamHub (breaks import cycle).
 diff --git a/docs/spec/README.md b/docs/spec/README.md
 index c376ed814..80bb5c7e3 100644
 --- a/docs/spec/README.md
@@ -249,27 +262,32 @@ index 000000000..1c51d349c
 +  }
 +})
 diff --git a/internal/ai/acp_conn_lifecycle.go b/internal/ai/acp_conn_lifecycle.go
-index 2e6efb56b..d3367e7f9 100644
+index 2e6efb56b..96e9637ca 100644
 --- a/internal/ai/acp_conn_lifecycle.go
 +++ b/internal/ai/acp_conn_lifecycle.go
-@@ -1443,6 +1443,7 @@ func (c *ACPConn) spawnLocked(ctx context.Context) (err error) {
+@@ -1443,6 +1443,11 @@ func (c *ACPConn) spawnLocked(ctx context.Context) (err error) {
  	c.stdoutFilter = stdoutFilter
  	c.rawRPC = rawRPC
  	c.acpSID = "" // cleared on respawn — will be set by ensureAliveWithSession
 +	c.customSteering = c.agent.Backend == model.CustomACPBackend && advertisesSteering(initResp.Meta)
++	var steeringCaps struct {
++		PendingStop bool `json:"pendingStop"`
++	}
++	c.pendingSteerStop = c.customSteering && initResp.Meta.Get("steering", &steeringCaps) == nil && steeringCaps.PendingStop
  	c.alive = true
  	c.lastUsed = time.Now()
  	c.startedAt = time.Now()
 diff --git a/internal/ai/acp_pool.go b/internal/ai/acp_pool.go
-index 0b6d55ae4..2305f39d7 100644
+index 0b6d55ae4..6231ecff8 100644
 --- a/internal/ai/acp_pool.go
 +++ b/internal/ai/acp_pool.go
-@@ -899,6 +899,9 @@ type ACPConn struct {
+@@ -899,6 +899,10 @@ type ACPConn struct {
  	// from NewSession response. Empty means no session yet.
  	acpSID string
  
 +	// customSteering is learned from this process's initialize response.
-+	customSteering bool
++	customSteering   bool
++	pendingSteerStop bool
 +
  	// lastNewSessionResp stores the NewSessionResponse from the most recent
  	// session/new so ExecuteStream can extract mode/config state. Cleared after reading.
@@ -376,7 +394,7 @@ index a0cfed562..66ea6a45f 100644
  	sessions, stats := scanCodexSessions(filepath.Join(codexHome, "sessions"), project, 100, 100)
  
 diff --git a/internal/ai/midturn.go b/internal/ai/midturn.go
-index c9f9e19bd..c1c8665e8 100644
+index c9f9e19bd..1a17766d6 100644
 --- a/internal/ai/midturn.go
 +++ b/internal/ai/midturn.go
 @@ -4,6 +4,10 @@ import (
@@ -390,7 +408,7 @@ index c9f9e19bd..c1c8665e8 100644
  )
  
  // ---------------------------------------------------------------------------
-@@ -114,6 +118,24 @@ type SteerEchoTracker interface {
+@@ -114,6 +118,47 @@ type SteerEchoTracker interface {
  // cycle. Nil (or returning nil) means no backend supports injection.
  var LookupMidTurnInjectorFn func(backendID string) MidTurnInjector
  
@@ -412,10 +430,33 @@ index c9f9e19bd..c1c8665e8 100644
 +	return c.alive && c.customSteering
 +}
 +
++// StopForPendingSteer keeps the host's prompt open when the adapter takes
++// responsibility for continuing an unread instruction in this session.
++func (c *ACPConn) StopForPendingSteer(ctx context.Context) bool {
++	if c == nil {
++		return false
++	}
++	c.mu.Lock()
++	sid := c.acpSID
++	ok := c.alive && c.pendingSteerStop && c.promptCancel != nil && sid != ""
++	c.mu.Unlock()
++	if !ok {
++		return false
++	}
++	raw, err := c.CallExtension(ctx, "_session/steering", map[string]any{
++		"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": ""}},
++		"_meta": map[string]any{"steering": map[string]bool{"stopIfPending": true}},
++	})
++	var result struct {
++		Outcome string `json:"outcome"`
++	}
++	return err == nil && json.Unmarshal(raw, &result) == nil && result.Outcome == "stopping"
++}
++
  // LookupInProcessMidTurnInjectorFn resolves the mid-turn policy of a backend
  // that runs in this process. Wired by internal/ai/backends alongside the ACP
  // lookup; nil means no in-process backend supports injection.
-@@ -166,6 +188,9 @@ func InjectMidTurn(
+@@ -166,6 +211,9 @@ func InjectMidTurn(
  	if conn == nil {
  		return MidTurnInjectResult{}
  	}
@@ -426,10 +467,10 @@ index c9f9e19bd..c1c8665e8 100644
  	res, err := injector.Inject(ctx, conn, req)
  	if err != nil {
 diff --git a/internal/ai/midturn_test.go b/internal/ai/midturn_test.go
-index 9f73d8f2d..9d5459767 100644
+index 9f73d8f2d..75600e9a8 100644
 --- a/internal/ai/midturn_test.go
 +++ b/internal/ai/midturn_test.go
-@@ -5,7 +5,9 @@ import (
+@@ -5,11 +5,32 @@ import (
  	"encoding/json"
  	"testing"
  
@@ -439,7 +480,30 @@ index 9f73d8f2d..9d5459767 100644
  
  	"clawbench/internal/model"
  )
-@@ -196,3 +198,22 @@ func (r *recordingInjector) Inject(_ context.Context, tr RawRPCTransport, _ MidT
+ 
++func TestStopForPendingSteerRequiresNegotiatedActivePrompt(t *testing.T) {
++	c := &ACPConn{alive: true, acpSID: "fixture", promptCancel: func() {}}
++	calls := 0
++	c.rawCallFnForTest = func(_ context.Context, method string, args any) (json.RawMessage, error) {
++		calls++
++		require.Equal(t, "_session/steering", method)
++		raw, err := json.Marshal(args)
++		require.NoError(t, err)
++		require.JSONEq(t, `{"sessionId":"fixture","prompt":[{"type":"text","text":""}],"_meta":{"steering":{"stopIfPending":true}}}`, string(raw))
++		return json.RawMessage(`{"outcome":"stopping"}`), nil
++	}
++	require.False(t, c.StopForPendingSteer(context.Background()))
++	c.pendingSteerStop = true
++	require.True(t, c.StopForPendingSteer(context.Background()))
++	c.promptCancel = nil
++	require.False(t, c.StopForPendingSteer(context.Background()))
++	require.Equal(t, 1, calls)
++}
++
+ // stubInjector records whether it was consulted.
+ type stubInjector struct {
+ 	called bool
+@@ -196,3 +217,22 @@ func (r *recordingInjector) Inject(_ context.Context, tr RawRPCTransport, _ MidT
  	}
  	return r.res, nil
  }
@@ -3593,71 +3657,34 @@ index fad775ea6..997e19371 100644
  	}
  	// Bound the replayed history just before this turn's own user row. Launchers
  	// that materialized the row pass its id; the rest (restart resume, reaper)
-diff --git a/internal/service/session_executor.go b/internal/service/session_executor.go
-index 38b4d7eab..8d4cc5fcc 100644
---- a/internal/service/session_executor.go
-+++ b/internal/service/session_executor.go
-@@ -301,9 +301,10 @@ type SessionExecutor struct {
- 	mu sync.Mutex
- 
- 	// Internal state accumulated during execution
--	blocks           []model.ContentBlock
--	responseMetadata *ai.Metadata
--	receivedTerminal bool
-+	blocks               []model.ContentBlock
-+	questionTranslations *liveQuestionTranslations
-+	responseMetadata     *ai.Metadata
-+	receivedTerminal     bool
- 	// terminalReason is why the backend ended the turn when it did not end on
- 	// its own (a done event's Reason). Empty for an ordinary completion. It
- 	// becomes a warning block so the reply is not presented as whole.
-@@ -799,6 +800,7 @@ func (e *SessionExecutor) handleNonTerminalEvent(event ai.StreamEvent) {
- 
- 	// Forward event to WS clients via StreamHub
- 	e.forwardEvent(event)
-+	e.checkLiveQuestions(event)
- 
- 	// metadata capture
- 	//
-@@ -1073,7 +1075,7 @@ func (e *SessionExecutor) persistToolCalls(blocks []model.ContentBlock) {
- 	}
- 	for i := range blocks {
- 		b := &blocks[i]
--		if b.Type != "tool_use" || b.ID == "" {
-+		if b.Type != eventTypeToolUse || b.ID == "" {
- 			continue
- 		}
- 		inputJSON, _ := json.Marshal(b.Input)
-@@ -1554,6 +1556,8 @@ func (e *SessionExecutor) splitAtSteerBoundaryLocked(queueID string) bool {
- 		return false
- 	}
- 
-+	e.translateFinalizedReply(beforeID, e.blocks)
-+
- 	// Open the "after" half: a fresh streaming assistant row. Its id is higher
- 	// than the injected question's (the question was materialized into
- 	// chat_history at injection time), so it lands directly below that question
-@@ -2144,6 +2148,8 @@ func (e *SessionExecutor) Finalize(result RunResult, eventCh <-chan ai.StreamEve
- 			slog.String("err", err.Error()))
- 	}
- 
-+	e.translateFinalizedReply(msgID, blocks)
-+
- 	// Trigger summarization for all assistant messages in this session that
- 	// don't yet have a summary. SetSessionRunning(false) uses skipEvent=true
- 	// (the caller emits its own terminal event), so triggerChatSummarization
-@@ -2202,3 +2208,11 @@ func (e *SessionExecutor) Finalize(result RunResult, eventCh <-chan ai.StreamEve
- 
- 	return result
+diff --git a/internal/service/session_runtime.go b/internal/service/session_runtime.go
+index d1ea45811..ee44c6ac1 100644
+--- a/internal/service/session_runtime.go
++++ b/internal/service/session_runtime.go
+@@ -898,6 +898,23 @@ func GetCancelReason(sessionID string) string {
+ 	return reason
  }
-+
-+func (e *SessionExecutor) translateFinalizedReply(msgID int64, blocks []model.ContentBlock) {
-+	preview := e.questionTranslations
-+	e.questionTranslations = nil
-+	if msgID > 0 {
-+		triggerMessageTranslation(msgID, blocks, e.cfg.ProjectPath, e.timelineSID(), preview)
+ 
++// StopInteractiveSession handles the stop button. Teardown and archive use
++// CancelSession directly and must always stop the whole session.
++func StopInteractiveSession(sessionID string) bool {
++	turn, running := CurrentTurnID(sessionID)
++	if running {
++		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++		defer cancel()
++		if ai.GetACPConnManager().GetConn(sessionID).StopForPendingSteer(ctx) {
++			return true
++		}
++		if current, ok := CurrentTurnID(sessionID); !ok || current != turn {
++			return true
++		}
 +	}
++	return CancelSession(sessionID)
 +}
++
+ // CancelSession cancels an ongoing AI stream for a session.
+ // Returns true if session was found and cancelled, or if session is already not running (idempotent).
+ func CancelSession(sessionID string) bool {
 diff --git a/internal/service/skills_prompt_test.go b/internal/service/skills_prompt_test.go
 index 8aa7474bf..4ba12c71a 100644
 --- a/internal/service/skills_prompt_test.go
@@ -6408,7 +6435,7 @@ index 699b16836..2a79b2c59 100644
          it('dispatches clawbench-summary-update custom event for chat_message summary_update', () => {
              const dispatchSpy = vi.spyOn(window, 'dispatchEvent')
 diff --git a/web/src/composables/__tests__/useSessionManager.test.ts b/web/src/composables/__tests__/useSessionManager.test.ts
-index 7e8f658e3..7940849f3 100644
+index 7e8f658e3..1189931a5 100644
 --- a/web/src/composables/__tests__/useSessionManager.test.ts
 +++ b/web/src/composables/__tests__/useSessionManager.test.ts
 @@ -1255,6 +1255,25 @@ describe('useSessionManager', () => {
@@ -6446,7 +6473,7 @@ index 7e8f658e3..7940849f3 100644
              addQueued('session-1', { queueId: 'q1', text: 'hello' })
              const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
                  jsonResponse(200, { inserted: true, msgId: 7 }),
-@@ -1278,7 +1297,7 @@ describe('useSessionManager', () => {
+@@ -1278,10 +1297,12 @@ describe('useSessionManager', () => {
              const opts = createMockOptions()
              const mgr = useSessionManager(opts)
  
@@ -6455,6 +6482,11 @@ index 7e8f658e3..7940849f3 100644
  
              expect(ok).toBe(true)
              expect(getQueue('session-1')).toHaveLength(0)
++            expect(mockToastShow).toHaveBeenCalledWith('chat.pending.insertAccepted',
++                expect.objectContaining({ type: 'success' }))
+             fetchSpy.mockRestore()
+         })
+     })
 diff --git a/web/src/composables/useAgents.ts b/web/src/composables/useAgents.ts
 index 5160b928d..3bc0c6c62 100644
 --- a/web/src/composables/useAgents.ts
@@ -6483,7 +6515,7 @@ index 65d173aeb..1e97cd62e 100644
                  if (msg.event === 'chat_recommendation') {
                      window.dispatchEvent(new CustomEvent('clawbench-recommendation', { detail: msg.data }))
 diff --git a/web/src/composables/useSessionManager.ts b/web/src/composables/useSessionManager.ts
-index 658325d39..ca480330a 100644
+index 658325d39..a69e488f2 100644
 --- a/web/src/composables/useSessionManager.ts
 +++ b/web/src/composables/useSessionManager.ts
 @@ -277,6 +277,7 @@ export function useSessionManager(options: UseSessionManagerOptions) {
@@ -6503,7 +6535,7 @@ index 658325d39..ca480330a 100644
            toast.show(gt('chat.pending.insertFailed'), { icon: 'warning', type: 'info' })
          } else if (data?.reason === 'not_queued') {
            toast.show(gt('chat.pending.interruptNotQueued'), { icon: 'warning', type: 'info' })
-@@ -310,14 +311,13 @@ export function useSessionManager(options: UseSessionManagerOptions) {
+@@ -310,14 +311,14 @@ export function useSessionManager(options: UseSessionManagerOptions) {
          return false
        }
  
@@ -6511,6 +6543,7 @@ index 658325d39..ca480330a 100644
 +        // Older clients can request interrupt on a custom ACP session whose
 +        // live connection supports steering. Both routes acknowledge insertion.
 +        removeQueued(sessionId, queueId)
++        toast.show(gt('chat.pending.insertAccepted'), { icon: 'success', type: 'success' })
 +        return true
 +      }
        if (mode === 'insert') {
@@ -6538,7 +6571,7 @@ index 48cd310fe..c409481c6 100644
    'chat.fork_context_budget': 100000,
    'chat.auto_continue_enabled': false,
 diff --git a/web/src/i18n/locales/en.ts b/web/src/i18n/locales/en.ts
-index ac15b39b9..2ef4734fe 100644
+index ac15b39b9..60818e064 100644
 --- a/web/src/i18n/locales/en.ts
 +++ b/web/src/i18n/locales/en.ts
 @@ -1426,6 +1426,10 @@ export default {
@@ -6552,7 +6585,15 @@ index ac15b39b9..2ef4734fe 100644
        summaryViewOriginal: 'Original',
        summaryViewSummary: 'Summary',
        deepThinking: 'Thinking',
-@@ -4026,6 +4030,8 @@ export default {
+@@ -1613,6 +1617,7 @@ export default {
+       queuing: 'Queued',
+       insert: 'Insert',
+       insertHint: 'Join the reply being written now; its current work continues',
++      insertAccepted: 'Message inserted',
+       interruptHint: 'Stop the reply being written and do this message instead',
+       insertFailed: 'Could not insert right now — the message is still queued',
+       actionFailed: 'Action failed — the message is still queued',
+@@ -4026,6 +4031,8 @@ export default {
        agentPreferredMode: 'Preferred Mode',
        agentPreferredModeDesc: 'Mode new sessions start in. A mode only narrows the tool grant above; it never widens it',
        agentConfigOptionUnset: "Follow the agent's own default",
@@ -6561,7 +6602,7 @@ index ac15b39b9..2ef4734fe 100644
        agentAutoApprove: 'Auto-Approve by Default',
        agentAutoApproveDesc: 'New sessions created with this agent start with Auto-Approve on, saved to the session so it survives a reload; you can still turn it off per session',
        agentProjectOnly: 'Only This Project',
-@@ -4551,6 +4557,19 @@ export default {
+@@ -4551,6 +4558,19 @@ export default {
        summaryModelProviderNoEndpoint: 'This provider has no API endpoint (it only injects a key), so it cannot back the summary.',
        summaryModelProbeFailed: 'Could not load a model list ({reason}) — type a model id instead.',
        summaryModelUse: 'Use',
@@ -6582,7 +6623,7 @@ index ac15b39b9..2ef4734fe 100644
        chatRecommendEnabled: 'Recommended Reply',
        chatRecommendEnabledDesc: 'After each assistant reply, suggest a recommended reply based on the conclusion; auto-fill when the input is empty',
 diff --git a/web/src/i18n/locales/zh.ts b/web/src/i18n/locales/zh.ts
-index a5ac1887a..f6cda70bc 100644
+index a5ac1887a..10e0ae6a2 100644
 --- a/web/src/i18n/locales/zh.ts
 +++ b/web/src/i18n/locales/zh.ts
 @@ -1429,6 +1429,10 @@ export default {
@@ -6596,7 +6637,15 @@ index a5ac1887a..f6cda70bc 100644
        summaryViewOriginal: '原文',
        summaryViewSummary: '摘要',
        deepThinking: '深度思考',
-@@ -4024,6 +4028,8 @@ export default {
+@@ -1615,6 +1619,7 @@ export default {
+     pending: {
+       queuing: '排队中',
+       insert: '插话',
++      insertAccepted: '插话已插入',
+       insertHint: '把这条消息并入正在生成的回复，本轮的工作继续',
+       interruptHint: '停止正在生成的回复，立即改做这条消息',
+       insertFailed: '当前无法插入，消息仍在队列中',
+@@ -4024,6 +4029,8 @@ export default {
        agentPreferredMode: '首选模式',
        agentPreferredModeDesc: '新建会话默认使用的模式。模式只会收窄上面的工具权限，不会扩大',
        agentConfigOptionUnset: '跟随智能体',
@@ -6605,7 +6654,7 @@ index a5ac1887a..f6cda70bc 100644
        agentAutoApprove: '新建会话默认自动审批',
        agentAutoApproveDesc: '用此智能体新建会话时，自动审批默认开启并写入会话，重启后仍保留；之后仍可在会话中单独关闭',
        agentProjectOnly: '仅当前项目',
-@@ -4550,6 +4556,19 @@ export default {
+@@ -4550,6 +4557,19 @@ export default {
        summaryModelProviderNoEndpoint: '该提供商没有 API 端点（仅注入密钥），不能用于摘要。',
        summaryModelProbeFailed: '未能获取模型清单（{reason}），可直接输入模型 ID。',
        summaryModelUse: '使用',
@@ -7271,3 +7320,178 @@ index fd50f4152..f09105a8a 100644
  /**
   * Replace every located <clawbench-ask-question> span with what should be shown in its
   * place.
+diff --git a/internal/ai/acp_conn_prompt.go b/internal/ai/acp_conn_prompt.go
+index ca60fd7fd5176b009235931a7d2ec0817c1d9bdd..3832cbfba4c96e204872084722bf3a6e89a4a902 100644
+--- a/internal/ai/acp_conn_prompt.go
++++ b/internal/ai/acp_conn_prompt.go
+@@ -519,6 +519,7 @@ func (c *ACPConn) emitPromptResponseUsage(usage *acp.Usage, respMeta map[string]
+ 	// metadata event and the usage_update payload.
+ 	meta := &Metadata{}
+ 	applyPromptResponseUsageToMetadata(meta, usage)
++	meta.NativeSessionID, _ = respMeta["safecode/nativeSessionId"].(string)
+ 
+ 	// The PromptResponse carries no cost, but agents like Claude report it on
+ 	// the final usage_update of the turn (e.g. cost=0.1568 USD) which reached
+diff --git a/internal/ai/acp_replay_test.go b/internal/ai/acp_replay_test.go
+index fd4649656d860811a153d528bc39e3213e2ae4d2..444fac3b12b6c1de57b6616189ac344d6d3d57f7 100644
+--- a/internal/ai/acp_replay_test.go
++++ b/internal/ai/acp_replay_test.go
+@@ -12,6 +12,24 @@ import (
+ 	"clawbench/internal/model"
+ )
+ 
++func TestACPPromptTailMetadata_NativeSessionIdentity(t *testing.T) {
++	conn := &ACPConn{}
++	events := make(chan StreamEvent, 4)
++	conn.emitPromptTailMetadata(acp.PromptResponse{
++		StopReason: acp.StopReason("end_turn"),
++		Meta:       acptest.Meta(map[string]any{"safecode/nativeSessionId": "cloudcli-session"}),
++	}, events)
++	select {
++	case event := <-events:
++		require.Equal(t, "metadata", event.Type)
++		require.NotNil(t, event.Meta)
++		assert.Equal(t, "cloudcli-session", event.Meta.NativeSessionID)
++		assert.Empty(t, event.Meta.SessionID)
++	default:
++		t.Fatal("missing metadata event")
++	}
++}
++
+ // ---------------------------------------------------------------------------
+ // Replayed-chunk filter (codebuddy resume defect defense)
+ //
+diff --git a/internal/ai/interface.go b/internal/ai/interface.go
+index c7571957a577096cdd9bde181d459a20c11f516f..adfaa66ca0a03359efb3cc1de8af4466ea372671 100644
+--- a/internal/ai/interface.go
++++ b/internal/ai/interface.go
+@@ -224,6 +224,7 @@ type Metadata struct {
+ 	// total.
+ 	CostSessionTotal float64 `json:"-"`
+ 	SessionID        string  `json:"sessionId,omitempty"`
++	NativeSessionID  string  `json:"-"` // Provider session identity for message details.
+ 	StopReason       string  `json:"stopReason,omitempty"`
+ 	IsError          bool    `json:"isError,omitempty"`
+ 	ErrorMessage     string  `json:"errorMessage,omitempty"`
+diff --git a/internal/ai/metadata_merge.go b/internal/ai/metadata_merge.go
+index 9f51bce628bcc86ad665640bc4183b51d3d14a56..8d8fb319f70ea3f52c339e4eb0e13d858e431ed8 100644
+--- a/internal/ai/metadata_merge.go
++++ b/internal/ai/metadata_merge.go
+@@ -34,6 +34,7 @@ func MergeMetadata(dst, src *Metadata) {
+ 	fillStr(&dst.Transport, src.Transport)
+ 	fillStr(&dst.Model, src.Model)
+ 	fillStr(&dst.SessionID, src.SessionID)
++	fillStr(&dst.NativeSessionID, src.NativeSessionID)
+ 	fillStr(&dst.StopReason, src.StopReason)
+ 	fillStr(&dst.ErrorMessage, src.ErrorMessage)
+ 	fillStr(&dst.RequestID, src.RequestID)
+diff --git a/internal/service/session_executor.go b/internal/service/session_executor.go
+index 38b4d7eab91d2be9c86f86e4e0f201f32935dfbc..4c6c265bd360767e7b4f504ce0b7186461edabc9 100644
+--- a/internal/service/session_executor.go
++++ b/internal/service/session_executor.go
+@@ -301,9 +301,10 @@ type SessionExecutor struct {
+ 	mu sync.Mutex
+ 
+ 	// Internal state accumulated during execution
+-	blocks           []model.ContentBlock
+-	responseMetadata *ai.Metadata
+-	receivedTerminal bool
++	blocks               []model.ContentBlock
++	questionTranslations *liveQuestionTranslations
++	responseMetadata     *ai.Metadata
++	receivedTerminal     bool
+ 	// terminalReason is why the backend ended the turn when it did not end on
+ 	// its own (a done event's Reason). Empty for an ordinary completion. It
+ 	// becomes a warning block so the reply is not presented as whole.
+@@ -799,6 +800,7 @@ func (e *SessionExecutor) handleNonTerminalEvent(event ai.StreamEvent) {
+ 
+ 	// Forward event to WS clients via StreamHub
+ 	e.forwardEvent(event)
++	e.checkLiveQuestions(event)
+ 
+ 	// metadata capture
+ 	//
+@@ -1073,7 +1075,7 @@ func (e *SessionExecutor) persistToolCalls(blocks []model.ContentBlock) {
+ 	}
+ 	for i := range blocks {
+ 		b := &blocks[i]
+-		if b.Type != "tool_use" || b.ID == "" {
++		if b.Type != eventTypeToolUse || b.ID == "" {
+ 			continue
+ 		}
+ 		inputJSON, _ := json.Marshal(b.Input)
+@@ -1554,6 +1556,8 @@ func (e *SessionExecutor) splitAtSteerBoundaryLocked(queueID string) bool {
+ 		return false
+ 	}
+ 
++	e.translateFinalizedReply(beforeID, e.blocks)
++
+ 	// Open the "after" half: a fresh streaming assistant row. Its id is higher
+ 	// than the injected question's (the question was materialized into
+ 	// chat_history at injection time), so it lands directly below that question
+@@ -1800,7 +1804,9 @@ func (e *SessionExecutor) injectSessionMetadata(meta *ai.Metadata) {
+ 		meta.Model = sessionModel
+ 	}
+ 
+-	if extID := GetExternalSessionID(e.cfg.SessionID); extID != "" {
++	if meta.NativeSessionID != "" {
++		meta.SessionID = meta.NativeSessionID
++	} else if extID := GetExternalSessionID(e.cfg.SessionID); extID != "" {
+ 		meta.SessionID = extID
+ 	}
+ }
+@@ -2144,6 +2150,8 @@ func (e *SessionExecutor) Finalize(result RunResult, eventCh <-chan ai.StreamEve
+ 			slog.String("err", err.Error()))
+ 	}
+ 
++	e.translateFinalizedReply(msgID, blocks)
++
+ 	// Trigger summarization for all assistant messages in this session that
+ 	// don't yet have a summary. SetSessionRunning(false) uses skipEvent=true
+ 	// (the caller emits its own terminal event), so triggerChatSummarization
+@@ -2202,3 +2210,11 @@ func (e *SessionExecutor) Finalize(result RunResult, eventCh <-chan ai.StreamEve
+ 
+ 	return result
+ }
++
++func (e *SessionExecutor) translateFinalizedReply(msgID int64, blocks []model.ContentBlock) {
++	preview := e.questionTranslations
++	e.questionTranslations = nil
++	if msgID > 0 {
++		triggerMessageTranslation(msgID, blocks, e.cfg.ProjectPath, e.timelineSID(), preview)
++	}
++}
+diff --git a/internal/service/session_executor_test.go b/internal/service/session_executor_test.go
+index 02c1ca185380f0716c243bd953d7550695259164..9ac30a2a4e5cd9fc56abe9a57b012cd3db97ddd0 100644
+--- a/internal/service/session_executor_test.go
++++ b/internal/service/session_executor_test.go
+@@ -1133,6 +1133,29 @@ func TestSessionExecutor_Finalize_ExternalSessionIDInjected(t *testing.T) {
+ 	}
+ }
+ 
++func TestSessionExecutor_Finalize_ProviderSessionIDForDisplay(t *testing.T) {
++	setupExecutorDB(t)
++	sid := setupExecutorSession(t, "test-agent")
++	require.NoError(t, UpdateExternalSessionID(sid, "local-acp-session"))
++	executor := NewSessionExecutor(context.Background(), RunConfig{
++		SessionID: sid, StreamingMessageID: GetStreamingMessageID(sid),
++	})
++	events := make(chan ai.StreamEvent, 3)
++	events <- ai.StreamEvent{Type: "text", Content: "ok"}
++	events <- ai.StreamEvent{Type: "metadata", Meta: &ai.Metadata{NativeSessionID: "cloudcli-session"}}
++	events <- ai.StreamEvent{Type: "done"}
++	close(events)
++
++	result := executor.Finalize(executor.RunWithChannel(events), events)
++	require.Equal(t, "cloudcli-session", result.Metadata.SessionID)
++	require.Equal(t, "local-acp-session", GetExternalSessionID(sid))
++	var displayed string
++	require.NoError(t, store.ReadDB().QueryRow(
++		`SELECT json_extract(content, '$.metadata.sessionId') FROM chat_history WHERE id=?`, result.MsgID,
++	).Scan(&displayed))
++	require.Equal(t, "cloudcli-session", displayed)
++}
++
+ func TestSessionExecutor_CaptureExternalSessionID_Empty(t *testing.T) {
+ 	setupExecutorDB(t)
+ 
