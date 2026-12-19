@@ -282,6 +282,40 @@ index 0000000000000000000000000000000000000000..97f5de0aea687d41e0e1110090a5f613
 +    }
 +  }
 +})
+diff --git a/e2e/specs/markdown-visual-edit.spec.ts b/e2e/specs/markdown-visual-edit.spec.ts
+index c1f310a3997754beff4696d3fa40d7e87358e98e..cb327e28eb0f7686e1038bcf247be582b066faad 100644
+--- a/e2e/specs/markdown-visual-edit.spec.ts
++++ b/e2e/specs/markdown-visual-edit.spec.ts
+@@ -156,6 +156,29 @@ test.describe('Markdown visual editing', () => {
+     await exitVisualEdit(page)
+   })
+ 
++  test('shows only the formatting bar when selecting a link in visual edit mode', async ({ page }) => {
++    const written = await page.request.post('/api/file/write', {
++      data: { path: TEMP_FILE, content: '[Example link](https://example.com)\n' },
++    })
++    expect(written.ok()).toBe(true)
++    await openMarkdown(page, fm, nav, '__e2e_visual_edit.md')
++    await enterVisualEdit(page)
++
++    await page.locator('.md-editor .ProseMirror').focus()
++    await page.keyboard.press('Home')
++    await page.keyboard.press('Shift+End')
++
++    const formatBar = page.locator('.md-format-bar')
++    await expect(formatBar).toBeVisible()
++    await expect(page.locator('.quote-question-bar')).not.toBeVisible()
++    const linkButton = formatBar.getByTitle(/^(Link|链接)$/)
++    await expect(linkButton).toBeVisible()
++    await linkButton.click()
++    await expect(page.locator('.dlg-overlay').getByRole('textbox')).toBeVisible()
++    await page.keyboard.press('Escape')
++    await exitVisualEdit(page)
++  })
++
+   test('edits and saves a file without losing the markdown', async ({ page }) => {
+     await page.request.post('/api/file/write', {
+       data: { path: TEMP_FILE, content: '# 临时文件\n\n原始段落。\n' },
 diff --git a/internal/agentstore/store.go b/internal/agentstore/store.go
 index 0911c7b81d1336b0d39ba284d69caf437ba7ed58..a511a0e74f377269d47d4404510ac1e1ca4f588e 100644
 --- a/internal/agentstore/store.go
@@ -494,10 +528,33 @@ index 63192443ac602b46e8942f0616a682c7ae8c1f0e..9269cd48187997a53a062cd54236c3dc
  // EmitSessionStateEvents tests
  // ---------------------------------------------------------------------------
 diff --git a/internal/ai/acp_events.go b/internal/ai/acp_events.go
-index 5ed38156f378edef695b0efd4751a927aa59cde0..f60628d8a846227ee1e1f2667b540393a12a4a9f 100644
+index 5ed38156f378edef695b0efd4751a927aa59cde0..92fa2137a07550ffcab3c644fd8718a237e260a9 100644
 --- a/internal/ai/acp_events.go
 +++ b/internal/ai/acp_events.go
-@@ -635,6 +635,12 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
+@@ -279,17 +279,18 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
+ 			MemberName:       toolMember,
+ 			MemberColor:      frameMemberColor(backendID, conn, toolMeta),
+ 		})
+-		// A tool call is starting — mark it in-flight so the stall watchdog
+-		// treats the agent as active while it runs the tool.
++		event := mapACPToolCall(*tc, backendID, conn)
+ 		if conn != nil {
+-			conn.SetToolInFlight(true)
++			// A standalone terminal frame does not start a new in-flight tool.
++			if !event.Tool.Done {
++				conn.SetToolInFlight(true)
++			}
+ 			conn.RecordTurnOutput()
+ 		}
+ 		// Flush any pending debounce batch for this tool ID before the new call.
+ 		if deb != nil {
+ 			deb.handleToolCall(*tc)
+ 		}
+-		event := mapACPToolCall(*tc, backendID, conn)
+ 		send(event)
+ 
+ 	case update.ToolCallUpdate != nil:
+@@ -635,6 +636,12 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
  		slog.Debug("acp: session info update")
  
  	case update.UsageUpdate != nil:
@@ -510,6 +567,23 @@ index 5ed38156f378edef695b0efd4751a927aa59cde0..f60628d8a846227ee1e1f2667b540393
  		usageState := &UsageState{
  			Used: int(update.UsageUpdate.Used),
  			Size: int(update.UsageUpdate.Size),
+@@ -1206,7 +1213,15 @@ func mapToolCallName(tcu acp.SessionToolCallUpdate, tool *ToolCall, backendID st
+ // mapToolCallOutput extracts human-readable output from RawOutput or Content blocks.
+ func mapToolCallOutput(tcu acp.SessionToolCallUpdate, tool *ToolCall) {
+ 	content, _ := tcu.Content.Value()
+-	if rawOutput, ok := tcu.RawOutput.Value(); ok {
++	rawOutput, _ := tcu.RawOutput.Value()
++	setACPToolOutput(tool, rawOutput, content)
++}
++
++func setACPToolOutput(tool *ToolCall, rawOutput any, content []acp.ToolCallContent) {
++	if raw, ok := rawOutput.(json.RawMessage); ok {
++		rawOutput = rawJSONValue(raw)
++	}
++	if rawOutput != nil {
+ 		tool.Output = truncateToolOutput(extractACPToolOutput(rawOutput))
+ 	} else if len(content) > 0 {
+ 		tool.Output = truncateToolOutput(extractACPToolOutputFromContent(content))
 diff --git a/internal/ai/acp_events_test.go b/internal/ai/acp_events_test.go
 index d8f254d07e34698adcce993842bb9c3857c94931..e4139f830e2c1f8574fda10cb4ee88f3d6ac44d5 100644
 --- a/internal/ai/acp_events_test.go
@@ -614,10 +688,60 @@ index e6f1d460cd74ebb81fc96f438128a5b2284411d9..8f370085725b5c32bc0e252fb5fdd405
  }
  
 diff --git a/internal/ai/acp_test.go b/internal/ai/acp_test.go
-index 0fce299483fcc9e289fdca72ca5a6ed88d0af006..f13a5a6f60d5646181fd4fa544306ecfad653cdc 100644
+index 0fce299483fcc9e289fdca72ca5a6ed88d0af006..1fcec34c37176748e691ceb9606ec9b7d172dbbb 100644
 --- a/internal/ai/acp_test.go
 +++ b/internal/ai/acp_test.go
-@@ -2456,13 +2456,6 @@ func TestExtractModelListFromOpts_NoModelCategory(t *testing.T) {
+@@ -1077,6 +1077,49 @@ func TestMapACPSessionUpdate_ToolCall(t *testing.T) {
+ 	assertNoMoreACPEvents(ch, t)
+ }
+ 
++func TestMapACPSessionUpdate_TerminalToolCall(t *testing.T) {
++	for _, tt := range []struct {
++		name   string
++		frame  string
++		status string
++		output string
++	}{
++		{
++			name:   "Codex image view sends only a completed tool_call",
++			frame:  `{"sessionUpdate":"tool_call","toolCallId":"item-1","kind":"read","title":"View Image /project/fixture.png","status":"completed","rawInput":{"path":"/project/fixture.png"},"content":[{"type":"content","content":{"type":"resource_link","name":"/project/fixture.png","uri":"/project/fixture.png"}}]}`,
++			status: "success",
++		},
++		{
++			name:   "standalone failed tool call retains its output",
++			frame:  `{"sessionUpdate":"tool_call","toolCallId":"item-1","kind":"read","title":"Read image","status":"failed","rawInput":{"path":"/project/fixture.png"},"rawOutput":"file not found"}`,
++			status: "error",
++			output: "file not found",
++		},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			var update acp.SessionUpdate
++			require.NoError(t, json.Unmarshal([]byte(tt.frame), &update))
++			conn := NewACPConnForTest(&model.Agent{ID: "test", Backend: "codex"}, "sid")
++			ch := make(chan StreamEvent, 4)
++
++			mapACPSessionUpdate(update, ch, context.Background(), conn, nil)
++
++			events := drainACPEvents(ch, 2)
++			require.Len(t, events, 2)
++			assert.Equal(t, "thinking_done", events[0].Type)
++			assert.Equal(t, "tool_use", events[1].Type)
++			require.NotNil(t, events[1].Tool)
++			assert.Equal(t, "Read", events[1].Tool.Name)
++			assert.True(t, events[1].Tool.Done)
++			assert.Equal(t, tt.status, events[1].Tool.Status)
++			assert.Equal(t, tt.output, events[1].Tool.Output)
++			assert.Contains(t, events[1].Tool.Input, "/project/fixture.png")
++			assert.False(t, conn.toolInFlight.Load())
++			assertNoMoreACPEvents(ch, t)
++		})
++	}
++}
++
+ // --- mapACPSessionUpdate ToolCallUpdate tests ---
+ 
+ func TestMapACPSessionUpdate_ToolCallUpdate_Completed(t *testing.T) {
+@@ -2456,13 +2499,6 @@ func TestExtractModelListFromOpts_NoModelCategory(t *testing.T) {
  
  // --- ACP test helpers ---
  
@@ -631,6 +755,28 @@ index 0fce299483fcc9e289fdca72ca5a6ed88d0af006..f13a5a6f60d5646181fd4fa544306ecf
  // drainACPEvents reads exactly count events from ch.
  func drainACPEvents(ch chan StreamEvent, count int) []StreamEvent {
  	events := make([]StreamEvent, 0, count)
+diff --git a/internal/ai/acp_tool.go b/internal/ai/acp_tool.go
+index ce9beec9987c37f42bb02c74f7d0a67f13d06c75..8f5fd5e24875c0930c494e5f4da2ee957b2704d9 100644
+--- a/internal/ai/acp_tool.go
++++ b/internal/ai/acp_tool.go
+@@ -171,10 +171,16 @@ func acpRemapsForBackend(backendID string) map[string]string {
+ 	return GenericACPRemaps
+ }
+ 
+-// mapACPToolCall creates a StreamEvent from an ACP ToolCall start event.
++// mapACPToolCall creates a StreamEvent from the first frame for a tool.
+ // Delegates to parseACPToolCall for per-agent routing.
+ func mapACPToolCall(tc acp.SessionUpdateToolCall, backendID string, conn *ACPConn) StreamEvent {
+ 	tool := parseACPToolCall(backendID, tc)
++	// A tool can already be complete in its first frame (e.g. Codex image
++	// views). Keep tool_use so it creates a card even without any prior frame.
++	mapToolCallStatus(&tc.Status, tool)
++	if tool.Done {
++		setACPToolOutput(tool, tc.RawOutput, tc.Content)
++	}
+ 	meta := MetaAny(tc.Meta)
+ 	attr := frameAttribution(backendID, conn, meta)
+ 	attachParentToolCallIDToTool(tool, attr)
 diff --git a/internal/ai/backends/acp_wire.go b/internal/ai/backends/acp_wire.go
 index 51a027d6c13c96ea6a3188adc6c6ad05a712efbb..65dc1d592d32d332252aa49b85082060875eeb64 100644
 --- a/internal/ai/backends/acp_wire.go
@@ -6609,6 +6755,43 @@ index 484a8f43ddff21c38e889f2053b144f2e1ed87ce..7088c8734406148eb9748fbb0c643624
      describe('session_title_update event dispatch', () => {
          it('dispatches clawbench-session-title-update with the new title', () => {
              const dispatchSpy = vi.spyOn(window, 'dispatchEvent')
+diff --git a/web/src/composables/__tests__/useQuoteQuestion.test.ts b/web/src/composables/__tests__/useQuoteQuestion.test.ts
+index 2bc061496f254b50addd4a30f39bbea20230d23a..1fbdde76e3e5ed0f8355bf6a1ed68e0fdca964a2 100644
+--- a/web/src/composables/__tests__/useQuoteQuestion.test.ts
++++ b/web/src/composables/__tests__/useQuoteQuestion.test.ts
+@@ -1405,6 +1405,32 @@ describe('useQuoteQuestion', () => {
+       wrapper.unmount()
+     })
+ 
++    it('leaves selected links in the visual Markdown editor to its formatting bar', () => {
++      const wrapper = mountWithComposable()
++      const qq = useQuoteQuestion()
++      const preview = createSelectionInContainer('markdown-body', { 'data-file-path': '/readme.md' })
++      vi.advanceTimersByTime(150)
++      expect(qq.visible.value).toBe(true)
++
++      const editor = document.createElement('div')
++      editor.className = 'md-editor-host markdown-body'
++      editor.innerHTML = '<div class="ProseMirror" contenteditable="true"><a href="https://example.com">Link</a></div>'
++      document.body.appendChild(editor)
++      const range = document.createRange()
++      range.selectNodeContents(editor.querySelector('a')!)
++      const selection = window.getSelection()
++      selection?.removeAllRanges()
++      selection?.addRange(range)
++      document.dispatchEvent(new Event('selectionchange'))
++      vi.advanceTimersByTime(150)
++
++      expect(qq.visible.value).toBe(false)
++
++      wrapper.unmount()
++      editor.remove()
++      preview.remove()
++    })
++
+     it('shows bar when text is selected inside .raw-content-pre', () => {
+       const wrapper = mountWithComposable()
+       createSelectionInContainer('raw-content-pre', {
 diff --git a/web/src/composables/__tests__/useSessionManager.test.ts b/web/src/composables/__tests__/useSessionManager.test.ts
 index 6802164eb57fc14623fedd80703dd927cfe7ceab..36e3b89f989e0f5fa9eb0588adef5d6a691de082 100644
 --- a/web/src/composables/__tests__/useSessionManager.test.ts
@@ -6702,6 +6885,21 @@ index 7fa8a7b044e5bcf20f2ae78ed13fd43421de83af..3133d526f2fffe8b3ef89d4cc74fd75c
                  // Dispatch chat_recommendation for the chat input bar to auto-fill / show a suggestion chip
                  if (msg.event === 'chat_recommendation') {
                      window.dispatchEvent(new CustomEvent('clawbench-recommendation', { detail: msg.data }))
+diff --git a/web/src/composables/useQuoteQuestion.ts b/web/src/composables/useQuoteQuestion.ts
+index 2c4c32d055baf2f798de839c692ab33b0c0d6e89..3770058496d3a1c0d722c98364648c1601eb8199 100644
+--- a/web/src/composables/useQuoteQuestion.ts
++++ b/web/src/composables/useQuoteQuestion.ts
+@@ -574,6 +574,10 @@ function deriveQuoteData(sel: Selection, container: HTMLElement): QuoteData | nu
+  * the quote is still valid, just anonymous.
+  */
+ function quotableContainer(sel: Selection): HTMLElement | null {
++  // The visual Markdown editor shares .markdown-body with the preview for
++  // typography, but owns its selection UI (formatting and link editing).
++  if (closestElement(sel.anchorNode, '.md-editor-host') || closestElement(sel.focusNode, '.md-editor-host')) return null
++
+   // `.transcript` and `.live-chat` are the meeting's own content: the minutes
+   // and the chat are text the user may want to quote, and the meeting body
+   // carries the token that makes the quote addressable.
 diff --git a/web/src/composables/useSessionManager.ts b/web/src/composables/useSessionManager.ts
 index b9437050217f50ec34c8f8cd3267440b0fb379d5..e190a548675fe0eca01d3623af0e1ca865ed1137 100644
 --- a/web/src/composables/useSessionManager.ts
