@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
-$tag = 'v0.155.0'
-$commit = '501a59d5d8b55216320b4c82671aa132056b9978'
-$version = 'v0.155.0-safecode-kit.1'
-$apkSHA256 = 'a24326a0f7105bd678f60ef56f465a8162c3d831a3799c8da553d8f24758bc96'
+$tag = 'v0.156.0'
+$commit = 'e77c13bf467e835464b994a5a21ac01bbd25d3b9'
+$version = 'v0.156.0-safecode-kit.1'
+$apkSHA256 = '3842069afae3ade4180ce582ee299fff121cc4e1ed17e18ccadbe1bebee27a8e'
 $buildRoot = Join-Path $PSScriptRoot '.build'
 $source = Join-Path $buildRoot ('clawbench-' + [guid]::NewGuid().ToString('N'))
 $output = Join-Path $PSScriptRoot 'bin'
@@ -52,6 +52,8 @@ try {
     $env:CGO_ENABLED = '0'
     $env:GOOS = 'windows'
     $env:GOARCH = 'amd64'
+    go run ./internal/cmd/genshippedskills
+    Assert-LastCommand 'Generate shipped skills'
     go build -trimpath -buildvcs=false `
         -ldflags "-s -w -X clawbench/internal/version.Version=$version -X clawbench/internal/version.ClientBuildVersion=$tag" `
         -o (Join-Path $output 'clawbench.exe') ./cmd/server
