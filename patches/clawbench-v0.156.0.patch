@@ -68,6 +68,27 @@ index a20f718b8ece0f1727b8010a22714859930c3be9..6a32d5bc97de7e7b74d41511dc46cd18
 +- **本文件与 `docs/spec/README.md` 的散文计数（「373 个路径 / 471 个操作」）必须手工同步**：`openapi_drift_test.go` 只校验路径与鉴权的双向一致，**不校验计数**；这两处散文计数由 `internal/service/docs_drift_test.go` 的 `TestSpecDocsOpenAPICountsMatchSpec` 守住（改了数字却不同步会直接失败），但**按模块写死的端点清单无守卫**，新增端点须手工补进对应规格文档。计数口径是 `paths:` 下的**全部路径键**（含非 `/api/` 的 `/login`、`/share/{token}` 与 `/share-target`）与全部 HTTP 方法数。改动规格后跑 `grep -c "^  /" internal/api/openapi.yaml` 与 `grep -cE "^    (get|post|put|patch|delete):" internal/api/openapi.yaml` 复核。
  - **全双工流式端点无法用 schema 表达请求/响应体**：`/api/tunnel/stream`、`/api/tunnel/control` 是 duplex 字节流（无 `Content-Length`），OpenAPI 3.0 没有对应模型。这类端点的载荷形态（字段、消息类型、关闭语义）**必须写进 operation 的 `description`**，路径与方法照常建模。
  - 改完自检：路由无遗漏无多余、YAML 合法、无重复 `operationId`、`$ref` 可解析。
+diff --git a/docs/spec/core/ai-backend.md b/docs/spec/core/ai-backend.md
+index e83b580b32b747810c9a5846f5658214b373d381..2a420e8267ba538f040822bcfee707a07e1d25ae 100644
+--- a/docs/spec/core/ai-backend.md
++++ b/docs/spec/core/ai-backend.md
+@@ -213,7 +213,7 @@ sequenceDiagram
+ | **能力位** | `BackendPlugin.Spec`（`BackendSpec`） | 「是 / 否」的事实，不需要代码，只影响网关行为或界面 | `MCPUnsupported` / `MCPRejectsSSE` / `MCPAttachesAsync` / `ListSessionsOmitsEmptyTitle` / `ACPLoadSession` / `LoginCmd` 等 |
+ | **行为钩子** | `BackendPlugin.Behavior`（`ACPBehavior`） | 需要**读这一帧再算**，函数式，nil 即回落通用实现 | 见下表 |
+ 
+-#### `ACPBehavior` 钩子集合（16 个，全部可选）
++#### `ACPBehavior` 钩子集合（全部可选）
+ 
+ 各字段的 nil 语义是「用公共层的通用实现」，所以一个只说标准 ACP 的后端（cursor、dsh、grok）一个都不用填，照样能跑。
+ 
+@@ -221,6 +221,7 @@ sequenceDiagram
+ |---|---|---|
+ | `ParseToolCall` / `ParseToolCallUpdate` | 私有工具帧形状 → `ToolCall` | claude 家族（qoder/qodercn 复用同一函数值）、codebuddy、opencode 家族、pi、openclaw |
+ | `ExtractMeta` | 私有 `_meta` 里的 token / 缓存 / credit / trace | codebuddy、claude、codex |
++| `NewToolOutputMerger` | 按回合和调用 ID 在防抖前合并命令、读文件、搜索等工具的输出。历史同步使用独立实例。终态只带退出码时保留分段正文，有完整结果时优先采用完整结果。每次调用沿用 50 KiB 显示上限 | codex |
+ | `RefusalDetail` | `stopReason=refusal` 时真正的原因藏在 `_meta` 里（`-32603` 只是占位） | codebuddy |
+ | `ParentToolCallID` | 子智能体的父工具调用 id | claude 家族 |
+ | `AttributeFrame` | **一次答完**成员名 / 颜色 / 父工具调用 id；成员帧只有成员名、没有父链接，靠名字 join | codebuddy（Agent Teams） |
 diff --git a/docs/spec/database.md b/docs/spec/database.md
 index 3b198216d903f0278ed93ec9e006eb1f659d32ed..109a65b0733ec181703dc98a64e64331d91705ea 100644
 --- a/docs/spec/database.md
@@ -448,6 +469,57 @@ index 34742ff442234aab8bac33e7c204758db34af1e8..9d6b3decb4d24c507377a2f0e1ab37ec
  func TestSaveAgent_AutoApproveRoundTrip(t *testing.T) {
  	db := setupTestDBForAgents(t)
  
+diff --git a/internal/ai/acp_behavior.go b/internal/ai/acp_behavior.go
+index 00d0eff6994bb6c7014be74f824d7ef581864a45..e58f922bde1ee7f67ffb3635c627a6b8d05b596d 100644
+--- a/internal/ai/acp_behavior.go
++++ b/internal/ai/acp_behavior.go
+@@ -26,6 +26,10 @@ type ACPBehavior struct {
+ 	// ParseToolCallUpdate maps a tool_call_update frame to a ToolCall.
+ 	ParseToolCallUpdate func(tcu acp.SessionToolCallUpdate) *ToolCall
+ 
++	// NewToolOutputMerger creates a per-turn normalizer for adapters that
++	// stream output separately from the terminal tool frame.
++	NewToolOutputMerger func() ToolOutputMerger
++
+ 	// ExtractMeta reads the backend's private _meta usage/quota/trace payload.
+ 	ExtractMeta func(meta map[string]any) *MetaExtraction
+ 
+@@ -140,6 +144,19 @@ type ACPBehavior struct {
+ // internal/ai/backends to backends.LookupACPBehavior to avoid an import cycle.
+ var LookupACPBehaviorFn func(backendID string) *ACPBehavior
+ 
++// ToolOutputMerger runs in notification order, before debouncing. A replay
++// uses its own instance so it cannot consume a live call's output.
++type ToolOutputMerger func(acp.SessionUpdate) acp.SessionUpdate
++
++func newToolOutputMerger(conn *ACPConn) ToolOutputMerger {
++	if conn != nil {
++		if b := acpBehavior(conn.BackendID()); b != nil && b.NewToolOutputMerger != nil {
++			return b.NewToolOutputMerger()
++		}
++	}
++	return nil
++}
++
+ // acpBehavior returns the backend's hooks, or nil when it declares none.
+ func acpBehavior(backendID string) *ACPBehavior {
+ 	if LookupACPBehaviorFn == nil || backendID == "" {
+diff --git a/internal/ai/acp_client.go b/internal/ai/acp_client.go
+index 1ea4c1421ad2f50c1e70ed9f6b3be504730e91a7..6817dbad8159ac41d051320c93308df4e9366763 100644
+--- a/internal/ai/acp_client.go
++++ b/internal/ai/acp_client.go
+@@ -300,6 +300,11 @@ func (c *ClawBenchACPClient) GetAndClearLoadSessionBuf() []acp.SessionNotificati
+ 	buf := c.loadSessionBuf
+ 	c.loadSessionBuf = nil
+ 	c.loadSessionBufMu.Unlock()
++	if merge := newToolOutputMerger(c.connRef); merge != nil {
++		for i := range buf {
++			buf[i].Update = merge(buf[i].Update)
++		}
++	}
+ 	return buf
+ }
+ 
 diff --git a/internal/ai/acp_conn_lifecycle.go b/internal/ai/acp_conn_lifecycle.go
 index c127fcb19f2942f218d6440636c34f5033d5b2e0..4bb2860f7263c894cb1b50bbb5a3b0ffd5cbee29 100644
 --- a/internal/ai/acp_conn_lifecycle.go
@@ -527,11 +599,52 @@ index 63192443ac602b46e8942f0616a682c7ae8c1f0e..9269cd48187997a53a062cd54236c3dc
  // ---------------------------------------------------------------------------
  // EmitSessionStateEvents tests
  // ---------------------------------------------------------------------------
+diff --git a/internal/ai/acp_debounce.go b/internal/ai/acp_debounce.go
+index 76a774a94f5b8e167d5bb284b87c0b55f262c6ae..5b57f50fc3fb74f6827825a2b94f267f589b9c6d 100644
+--- a/internal/ai/acp_debounce.go
++++ b/internal/ai/acp_debounce.go
+@@ -25,8 +25,9 @@ type toolCallDebouncer struct {
+ 	// emit overrides ch when set (the session's event pump, see acp_pump.go):
+ 	// a tool update must go through the same ordered destination as the content
+ 	// around it, otherwise it can overtake the text it belongs between.
+-	emit func(StreamEvent)
+-	conn *ACPConn
++	emit        func(StreamEvent)
++	conn        *ACPConn
++	mergeOutput ToolOutputMerger
+ }
+ 
+ type pendingToolUpdate struct {
+@@ -40,9 +41,10 @@ const toolDebounceInterval = 50 * time.Millisecond
+ // newToolCallDebouncer creates a debouncer that forwards merged events to ch.
+ func newToolCallDebouncer(ch chan<- StreamEvent, conn *ACPConn) *toolCallDebouncer {
+ 	return &toolCallDebouncer{
+-		pending: make(map[string]*pendingToolUpdate),
+-		ch:      ch,
+-		conn:    conn,
++		pending:     make(map[string]*pendingToolUpdate),
++		mergeOutput: newToolOutputMerger(conn),
++		ch:          ch,
++		conn:        conn,
+ 	}
+ }
+ 
 diff --git a/internal/ai/acp_events.go b/internal/ai/acp_events.go
-index 5ed38156f378edef695b0efd4751a927aa59cde0..92fa2137a07550ffcab3c644fd8718a237e260a9 100644
+index 5ed38156f378edef695b0efd4751a927aa59cde0..dccef745a624ee1122a2850652b1631bfb1aa905 100644
 --- a/internal/ai/acp_events.go
 +++ b/internal/ai/acp_events.go
-@@ -279,17 +279,18 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
+@@ -92,6 +92,10 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
+ 		conn.ClearCompactionState()
+ 	}
+ 
++	if deb != nil && deb.mergeOutput != nil {
++		update = deb.mergeOutput(update)
++	}
++
+ 	switch {
+ 	case update.UserMessageChunk != nil:
+ 		// Mid-turn injection boundary (CodeBuddy `session/steer`).
+@@ -279,17 +283,18 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
  			MemberName:       toolMember,
  			MemberColor:      frameMemberColor(backendID, conn, toolMeta),
  		})
@@ -554,7 +667,7 @@ index 5ed38156f378edef695b0efd4751a927aa59cde0..92fa2137a07550ffcab3c644fd8718a2
  		send(event)
  
  	case update.ToolCallUpdate != nil:
-@@ -635,6 +636,12 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
+@@ -635,6 +640,12 @@ func mapACPSessionUpdateTo(update acp.SessionUpdate, ch chan<- StreamEvent, emit
  		slog.Debug("acp: session info update")
  
  	case update.UsageUpdate != nil:
@@ -567,7 +680,7 @@ index 5ed38156f378edef695b0efd4751a927aa59cde0..92fa2137a07550ffcab3c644fd8718a2
  		usageState := &UsageState{
  			Used: int(update.UsageUpdate.Used),
  			Size: int(update.UsageUpdate.Size),
-@@ -1206,7 +1213,15 @@ func mapToolCallName(tcu acp.SessionToolCallUpdate, tool *ToolCall, backendID st
+@@ -1206,7 +1217,15 @@ func mapToolCallName(tcu acp.SessionToolCallUpdate, tool *ToolCall, backendID st
  // mapToolCallOutput extracts human-readable output from RawOutput or Content blocks.
  func mapToolCallOutput(tcu acp.SessionToolCallUpdate, tool *ToolCall) {
  	content, _ := tcu.Content.Value()
@@ -832,6 +945,18 @@ index 8d55335b80851bdf56189828b273e82b8f3d8f7c..6699e634332dec040b0207fe89b6036f
  	assert.Equal(t, "Antigravity", plugin.Spec.Name)
  	assert.NotEmpty(t, plugin.Spec.Specialty)
  	assert.True(t, plugin.Spec.ACPLoadSession, "initialize advertises loadSession:true")
+diff --git a/internal/ai/backends/codex/custom.go b/internal/ai/backends/codex/custom.go
+index 82f6a1eaaad108d52fe7869e234ab32f490930b7..0795ca4c5341632100a4f2b4c0ed0ba017f2f571 100644
+--- a/internal/ai/backends/codex/custom.go
++++ b/internal/ai/backends/codex/custom.go
+@@ -41,6 +41,7 @@ func init() {
+ 		Behavior: &ai.ACPBehavior{
+ 			ParseToolCall:       ParseACPToolCall,
+ 			ParseToolCallUpdate: ParseACPToolCallUpdate,
++			NewToolOutputMerger: newToolOutputMerger,
+ 			// codex-acp shares claude's _meta.quota shape (same bridge stack).
+ 			ExtractMeta: claude.ExtractMeta,
+ 		},
 diff --git a/internal/ai/backends/codex/list_sessions_test.go b/internal/ai/backends/codex/list_sessions_test.go
 index a0cfed562999ad74751446b652501af15727bbc8..66ea6a45f3ffeca236eda5de93fa5cf9814fe34e 100644
 --- a/internal/ai/backends/codex/list_sessions_test.go
@@ -854,6 +979,304 @@ index a0cfed562999ad74751446b652501af15727bbc8..66ea6a45f3ffeca236eda5de93fa5cf9
  
  	sessions, stats := scanCodexSessions(filepath.Join(codexHome, "sessions"), project, 100, 100)
  
+diff --git a/internal/ai/backends/codex/tool_output.go b/internal/ai/backends/codex/tool_output.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6321629da23e3fafc784c0b6ca033ee92679f899
+--- /dev/null
++++ b/internal/ai/backends/codex/tool_output.go
+@@ -0,0 +1,171 @@
++package codex
++
++import (
++	"encoding/json"
++	"fmt"
++	"strings"
++	"unicode/utf8"
++
++	acp "github.com/coder/acp-go-sdk"
++
++	"clawbench/internal/ai"
++)
++
++// codex-acp sends terminal bytes in _meta, even for reads, searches and
++// directory listings. The last frame often carries just an exit code.
++type toolOutput struct {
++	text  strings.Builder
++	total int
++}
++
++func (o *toolOutput) append(data string) {
++	o.total += len(data)
++	if left := ai.MaxToolOutputBytes - o.text.Len(); left > 0 {
++		o.text.WriteString(data[:min(left, len(data))])
++	}
++}
++
++func (o *toolOutput) result() json.RawMessage {
++	text := o.text.String()
++	if o.total > len(text) {
++		suffix := fmt.Sprintf("\n[truncated: original %d bytes]", o.total)
++		end := ai.MaxToolOutputBytes - len(suffix)
++		for end > 0 && !utf8.RuneStart(text[end]) {
++			end--
++		}
++		text = text[:end] + suffix
++	}
++	raw, _ := json.Marshal(text)
++	return raw
++}
++
++func outputDelta(meta acp.Meta) string {
++	for _, key := range []string{"terminal_output_delta", "terminal_output", "mcp_output_delta"} {
++		if _, ok := meta[key]; !ok {
++			continue
++		}
++		var chunk struct {
++			Data string `json:"data"`
++		}
++		if meta.Get(key, &chunk) == nil && chunk.Data != "" {
++			return chunk.Data
++		}
++	}
++	return ""
++}
++
++// A content collection replaces the previous one. In particular, edits
++// report their diffs at start and only the status at completion.
++func contentOutput(content []acp.ToolCallContent) *toolOutput {
++	var out toolOutput
++	for _, block := range content {
++		switch {
++		case block.Diff != nil:
++			diff := block.Diff
++			out.append(diff.Path + "\n")
++			if diff.OldText != nil && *diff.OldText != "" {
++				out.append("- ")
++				out.append(*diff.OldText)
++				out.append("\n")
++			}
++			if diff.NewText != "" {
++				out.append("+ ")
++				out.append(diff.NewText)
++				out.append("\n")
++			}
++		case block.Content != nil && block.Content.Content.Text != nil:
++			if out.total != 0 {
++				out.append("\n")
++			}
++			out.append(block.Content.Content.Text.Text)
++		}
++	}
++	if out.total == 0 {
++		return nil
++	}
++	return &out
++}
++
++func hasResult(raw json.RawMessage) bool {
++	if len(raw) == 0 || string(raw) == "null" || string(raw) == `""` {
++		return false
++	}
++	var fields map[string]json.RawMessage
++	if raw[0] != '{' || json.Unmarshal(raw, &fields) != nil {
++		return true
++	}
++	_, exitOnly := fields["exit_code"]
++	return len(fields) > 1 || (len(fields) == 1 && !exitOnly)
++}
++
++type toolOutputs map[acp.ToolCallId]*toolOutput
++
++func (outputs toolOutputs) merge(id acp.ToolCallId, status acp.ToolCallStatus, meta acp.Meta,
++	content []acp.ToolCallContent, raw json.RawMessage,
++) json.RawMessage {
++	if id == "" {
++		return nil
++	}
++	if delta := outputDelta(meta); delta != "" {
++		if outputs[id] == nil {
++			outputs[id] = &toolOutput{}
++		}
++		outputs[id].append(delta)
++	}
++	if snapshot := contentOutput(content); snapshot != nil {
++		outputs[id] = snapshot
++	}
++	if status != acp.ToolCallStatusCompleted && status != acp.ToolCallStatusFailed {
++		return nil
++	}
++	out := outputs[id]
++	delete(outputs, id)
++	if out == nil || hasResult(raw) {
++		return nil
++	}
++	return out.result()
++}
++
++func newToolOutputMerger() ai.ToolOutputMerger {
++	outputs := make(toolOutputs)
++	// On replay the opening frame can already be terminal. The adapter then
++	// omits the unchanged status from the frame carrying the command result.
++	finished := make(map[acp.ToolCallId]acp.ToolCallStatus)
++	return func(update acp.SessionUpdate) acp.SessionUpdate {
++		switch {
++		case update.UserMessageChunk != nil:
++			clear(outputs)
++			clear(finished)
++		case update.ToolCall != nil:
++			tc := *update.ToolCall
++			delete(outputs, tc.ToolCallId)
++			delete(finished, tc.ToolCallId)
++			if tc.Status == acp.ToolCallStatusCompleted || tc.Status == acp.ToolCallStatusFailed {
++				finished[tc.ToolCallId] = tc.Status
++			}
++			if result := outputs.merge(tc.ToolCallId, tc.Status, tc.Meta, tc.Content, tc.RawOutput); result != nil {
++				tc.RawOutput = result
++				update.ToolCall = &tc
++			}
++		case update.ToolCallUpdate != nil:
++			tc := *update.ToolCallUpdate
++			status, hasStatus := tc.Status.Value()
++			if previous, ok := finished[tc.ToolCallId]; ok {
++				delete(finished, tc.ToolCallId)
++				if !hasStatus {
++					status = previous
++					tc.Status = acp.PatchSet(status)
++					update.ToolCallUpdate = &tc
++				}
++			}
++			meta, _ := tc.Meta.Value()
++			content, _ := tc.Content.Value()
++			raw, _ := tc.RawOutput.Value()
++			if result := outputs.merge(tc.ToolCallId, status, meta, content, raw); result != nil {
++				tc.RawOutput = acp.PatchSet(result)
++				update.ToolCallUpdate = &tc
++			}
++		}
++		return update
++	}
++}
+diff --git a/internal/ai/backends/codex/tool_output_test.go b/internal/ai/backends/codex/tool_output_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c551bb39a6a8aa3d1d2f6498399be6e5fcddc86d
+--- /dev/null
++++ b/internal/ai/backends/codex/tool_output_test.go
+@@ -0,0 +1,115 @@
++package codex
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++	"unicode/utf8"
++
++	acp "github.com/coder/acp-go-sdk"
++	"github.com/stretchr/testify/require"
++
++	"clawbench/internal/ai"
++	"clawbench/internal/model"
++)
++
++func wireUpdate(t *testing.T, wire string) acp.SessionUpdate {
++	t.Helper()
++	var u acp.SessionUpdate
++	require.NoError(t, json.Unmarshal([]byte(wire), &u))
++	return u
++}
++
++func TestCodexToolOutputThroughDebouncer(t *testing.T) {
++	ch := make(chan ai.StreamEvent, 32)
++	conn := ai.NewACPConnForTest(&model.Agent{ID: "demo", Backend: "codex"}, "test")
++	deb := ai.NewToolCallDebouncerForTest(ch, conn)
++	for _, frame := range []string{
++		`{"sessionUpdate":"tool_call","kind":"execute","title":"echo hi","toolCallId":"a","status":"in_progress"}`,
++		`{"sessionUpdate":"tool_call","kind":"read","title":"Read file","toolCallId":"b","status":"in_progress","locations":[{"path":"notes.md"}]}`,
++		`{"sessionUpdate":"tool_call_update","toolCallId":"a","_meta":{"terminal_output_delta":{"terminal_id":"a","data":"one\r\n"}}}`,
++		`{"sessionUpdate":"tool_call_update","toolCallId":"b","_meta":{"terminal_output_delta":{"terminal_id":"b","data":"first "}}}`,
++		`{"sessionUpdate":"tool_call_update","toolCallId":"a","_meta":{"terminal_output_delta":{"terminal_id":"a","data":"one\r\n"}}}`,
++		`{"sessionUpdate":"tool_call_update","toolCallId":"b","_meta":{"terminal_output_delta":{"terminal_id":"b","data":"line\n"}}}`,
++		`{"sessionUpdate":"tool_call_update","toolCallId":"b","rawOutput":{"exit_code":0},"content":null,"status":"completed"}`,
++		`{"sessionUpdate":"tool_call_update","toolCallId":"a","_meta":{"terminal_exit":{"terminal_id":"a","exit_code":1}},"status":"failed"}`,
++	} {
++		ai.MapACPSessionUpdateWithConnForTest(t.Context(), wireUpdate(t, frame), ch, conn, deb)
++	}
++	var blocks []model.ContentBlock
++	for len(ch) > 0 {
++		ai.AccumulateBlock(&blocks, <-ch)
++	}
++	require.Len(t, blocks, 2)
++	require.Equal(t, "one\r\none\r\n", blocks[0].Output)
++	require.Equal(t, "error", blocks[0].Status)
++	require.Equal(t, "first line\n", blocks[1].Output)
++	require.Equal(t, "success", blocks[1].Status)
++	require.Equal(t, "notes.md", blocks[1].Input["file_path"])
++	require.True(t, blocks[0].Done && blocks[1].Done)
++}
++
++func TestCodexToolOutputVariants(t *testing.T) {
++	for _, tt := range []struct {
++		name, start, end, want string
++	}{
++		{"replayed command", "", `"_meta":{"terminal_output_delta":{"data":"result"}}`, "result"},
++		{"terminal output", `"_meta":{"terminal_output":{"data":"hello"}}`, `"_meta":{"terminal_exit":{"exit_code":0}}`, "hello"},
++		{"MCP progress", `"_meta":{"mcp_output_delta":{"data":"progress"}}`, `"rawOutput":null`, "progress"},
++		{"MCP result", `"_meta":{"mcp_output_delta":{"data":"progress"}}`, `"rawOutput":{"result":"final"}`, "final"},
++		{"snapshot", `"_meta":{"terminal_output_delta":{"data":"part"}}`, `"content":[{"type":"content","content":{"type":"text","text":"complete"}}],"rawOutput":{"exit_code":0}`, "complete"},
++		{"non-output metadata", `"_meta":{"terminal_input":{"data":"input"}}`, `"content":null`, ""},
++		{"malformed", `"_meta":{"terminal_output_delta":{"data":42}}`, `"content":[]`, ""},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			merge := newToolOutputMerger()
++			const prefix = `{"sessionUpdate":"tool_call_update","toolCallId":"id",`
++			if tt.start != "" {
++				merge(wireUpdate(t, prefix+tt.start+"}"))
++			}
++			end := merge(wireUpdate(t, prefix+`"status":"completed",`+tt.end+"}"))
++			require.Equal(t, tt.want, ParseACPToolCallUpdate(*end.ToolCallUpdate).Output)
++			again := merge(wireUpdate(t, prefix+`"status":"completed"}`))
++			require.Empty(t, ParseACPToolCallUpdate(*again.ToolCallUpdate).Output)
++		})
++	}
++}
++
++func TestCodexToolOutputEditAndSingleFrame(t *testing.T) {
++	merge := newToolOutputMerger()
++	merge(wireUpdate(t, `{"sessionUpdate":"tool_call","toolCallId":"edit","title":"Editing files","kind":"edit","status":"in_progress","content":[{"type":"diff","path":"f.txt","oldText":"old","newText":"new"}]}`))
++	end := merge(wireUpdate(t, `{"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"}`))
++	require.Equal(t, "f.txt\n- old\n+ new\n", ParseACPToolCallUpdate(*end.ToolCallUpdate).Output)
++	call := merge(wireUpdate(t, `{"sessionUpdate":"tool_call","title":"List files","kind":"read","toolCallId":"ls","status":"completed","_meta":{"terminal_output_delta":{"data":"a.txt"}}}`))
++	require.JSONEq(t, `"a.txt"`, string(call.ToolCall.RawOutput))
++}
++
++func TestCodexToolOutputReplayOmitsRepeatedStatus(t *testing.T) {
++	for status, expected := range map[string]string{"completed": "success", "failed": "error"} {
++		merge := newToolOutputMerger()
++		merge(wireUpdate(t, `{"sessionUpdate":"tool_call","title":"Read file","toolCallId":"r","kind":"read","status":"`+status+`"}`))
++		end := merge(wireUpdate(t, `{"sessionUpdate":"tool_call_update","toolCallId":"r","rawOutput":{"exit_code":1},"_meta":{"terminal_output_delta":{"data":"result"}}}`))
++		tool := ParseACPToolCallUpdate(*end.ToolCallUpdate)
++		require.True(t, tool.Done)
++		require.Equal(t, expected, tool.Status)
++		require.Equal(t, "result", tool.Output)
++	}
++}
++
++func TestCodexToolOutputBoundAndIsolation(t *testing.T) {
++	merge := newToolOutputMerger()
++	data := strings.Repeat("界", ai.MaxToolOutputBytes)
++	chunk := wireUpdate(t, `{"sessionUpdate":"tool_call_update","toolCallId":"a","_meta":{"terminal_output_delta":{"data":"`+data+`"}}}`)
++	end := wireUpdate(t, `{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}`)
++	merge(chunk)
++	merge(chunk)
++	require.True(t, newToolOutputMerger()(end).ToolCallUpdate.RawOutput.IsUnset())
++	got := ParseACPToolCallUpdate(*merge(end).ToolCallUpdate).Output
++	require.LessOrEqual(t, len(got), ai.MaxToolOutputBytes)
++	require.True(t, utf8.ValidString(got))
++	require.Contains(t, got, "[truncated: original 307200 bytes]")
++	require.True(t, end.ToolCallUpdate.RawOutput.IsUnset())
++	merge(chunk)
++	merge(wireUpdate(t, `{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"next"}}`))
++	require.True(t, merge(end).ToolCallUpdate.RawOutput.IsUnset())
++}
 diff --git a/internal/ai/interface.go b/internal/ai/interface.go
 index 583f897b7c25eec4d4516371550cbdbcf7afe515..8b7c8aacfc847c3480721d6cd273cdd15392a063 100644
 --- a/internal/ai/interface.go
@@ -5892,6 +6315,88 @@ index 1a81611d534b376b9e5b21d206014e8662170b9d..a40f08e8fe9aff2768a0c278f63d447d
          @close="projectDialogOpen = false"
        />
  
+diff --git a/web/src/components/browser/BrowserPanel.vue b/web/src/components/browser/BrowserPanel.vue
+index 7fb8337ef21b5285d4b1741178f2c1fdf6ee3dc2..8e6da8d9aab5fb38713f9d3185d05de187180310 100644
+--- a/web/src/components/browser/BrowserPanel.vue
++++ b/web/src/components/browser/BrowserPanel.vue
+@@ -373,7 +373,7 @@ function ensureAndroidView(tabId: string): AndroidBrowserTabView {
+     if (state.title) current.title = state.title
+     if (state.favicon !== undefined) current.favicon = state.favicon
+     current.loading = state.loading
+-    if (state.findCount !== undefined) {
++    if (tabId === activeTabId.value && state.findCount !== undefined) {
+       if (state.findCount === '') findCount.value = ''
+       else if (state.findCount === '0') findCount.value = t('browser.findNoResult')
+       else {
+@@ -456,6 +456,7 @@ function closeTab(tabId: string): void {
+ 
+ /** 切到一个标签：地址栏与工具条状态跟着它走，AI 的命令也作用在它上面。 */
+ function selectTab(tabId: string): void {
++  if (nativeBrowser && tabId !== activeTabId.value) findCount.value = ''
+   activeTabId.value = tabId
+   const tab = tabs.value.find((t) => t.id === tabId)
+   address.value = tab?.url || ''
+@@ -606,8 +607,7 @@ function reload(): void {
+  * 页内查找：Ctrl+F 打开条子，回车/Shift+回车在匹配之间跳。
+  *
+  * 桌面端的 `<webview>` 自带 `findInPage` / `stopFindInPage`（返回请求号，
+- * 结果经 `found-in-page` 事件回来）；安卓的原生视图没有查找接口，所以安卓上
+- * 这个条子会给出「搜不到」的提示而不是假装成功。
++ * 结果经 `found-in-page` 事件回来）。移动端通过 `browser_state` 接收查找计数。
+  */
+ function openFind(): void {
+   findOpen.value = true
+@@ -637,7 +637,7 @@ function findNext(backwards = false): void {
+   if (nativeBrowser) {
+     const av = androidViews.get(activeTabId.value)
+     if (!av) return
+-    av.findInPage(query)
++    av.findInPage(query, backwards)
+     return
+   }
+   const view = activeWebview() as (WebviewElement & {
+diff --git a/web/src/components/browser/__tests__/BrowserPanel.test.ts b/web/src/components/browser/__tests__/BrowserPanel.test.ts
+index 809ae2c7d6c13e7b649e547467f7aa6211cca939..04acbe4bfadc1db53cee4b3f8d17308c82c91874 100644
+--- a/web/src/components/browser/__tests__/BrowserPanel.test.ts
++++ b/web/src/components/browser/__tests__/BrowserPanel.test.ts
+@@ -107,6 +107,37 @@ afterEach(() => {
+ })
+ 
+ describe('BrowserPanel', () => {
++  it('keeps native find results on the active tab and forwards the previous button to ArkWeb', async () => {
++    const browserFind = vi.fn()
++    const host = window as unknown as { ClawBenchHarmony?: unknown }
++    host.ClawBenchHarmony = {
++      browserShow: vi.fn(), browserFind, getHostPlatform: () => 'harmonyos',
++    }
++    const report = (tabId: string) => window.dispatchEvent(new CustomEvent('browser_state', {
++      detail: { tabId, loading: false, findCount: '2/3' },
++    }))
++    try {
++      const wrapper = mountPanel()
++      await nextTick()
++      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true }))
++      await nextTick()
++      await wrapper.get('[data-role="browser-find-input"]').setValue('Guest')
++      await wrapper.get('[data-action="find-prev"]').trigger('click')
++      expect(browserFind).toHaveBeenCalledWith('tab-1', 'Guest', true)
++      report('tab-1')
++      await nextTick()
++      expect(wrapper.get('.browser-find-count').text()).toBe('2 of 3')
++      await wrapper.get('[data-action="new-tab"]').trigger('click')
++      report('tab-1')
++      await nextTick()
++      expect(wrapper.find('.browser-find-count').exists()).toBe(false)
++      await wrapper.get('[data-action="find-next"]').trigger('click')
++      expect(browserFind).toHaveBeenCalledWith('tab-2', 'Guest', false)
++    } finally {
++      delete host.ClawBenchHarmony
++    }
++  })
++
+   it('renders the toolbar buttons and the address bar', async () => {
+     const wrapper = mountPanel()
+     await nextTick()
 diff --git a/web/src/components/chat/ChatInputBar.vue b/web/src/components/chat/ChatInputBar.vue
 index e96110739a5747ab26c99fe761e263eb4ede337f..936ca17df8a140bb4da0260661678c852731da74 100644
 --- a/web/src/components/chat/ChatInputBar.vue
@@ -6755,6 +7260,65 @@ index 484a8f43ddff21c38e889f2053b144f2e1ed87ce..7088c8734406148eb9748fbb0c643624
      describe('session_title_update event dispatch', () => {
          it('dispatches clawbench-session-title-update with the new title', () => {
              const dispatchSpy = vi.spyOn(window, 'dispatchEvent')
+diff --git a/web/src/composables/__tests__/usePortForward.test.ts b/web/src/composables/__tests__/usePortForward.test.ts
+index 1931bf4e2a92121d0302c9bde7d2ebda623c475a..d4062b6868f86d9b7d3885e262a5d80882deba2d 100644
+--- a/web/src/composables/__tests__/usePortForward.test.ts
++++ b/web/src/composables/__tests__/usePortForward.test.ts
+@@ -2018,9 +2018,8 @@ describe('usePortForward', () => {
+             mockApiPut.mockResolvedValue({ status: 'ok' })
+ 
+             const { usePortForward } = await import('@/composables/usePortForward')
+-            const { ensurePortRegistered, loadPorts } = usePortForward()
+-
+-            await loadPorts()
++            // The first tap can arrive before the port panel has loaded.
++            const { ensurePortRegistered } = usePortForward()
+ 
+             const result = await ensurePortRegistered(3000, 'http')
+ 
+@@ -2083,6 +2082,42 @@ describe('usePortForward', () => {
+         })
+     })
+ 
++    it('awaits the actual local bind before opening an already registered link', async () => {
++        mockIsAppMode.value = true
++        mockApiGet.mockResolvedValue({ ports: [{ port: 8080, localPort: 8100, host: '', enabled: true }] })
++        const add = vi.fn().mockResolvedValueOnce({ ok: true, port: 8101 }).mockResolvedValueOnce(false)
++        ;(window as any).ClawBenchNative = { addForwardedPort: add }
++        const { loadPorts, ensurePortRegistered } = (await import('@/composables/usePortForward')).usePortForward()
++        await loadPorts()
++        expect(await ensurePortRegistered(8080, 'http')).toBe(8101)
++        expect(add).toHaveBeenCalledWith(8100, 8080, '')
++        await expect(ensurePortRegistered(8080, 'http')).rejects.toThrow('binding failed')
++    })
++
++    it('removes obsolete targets and directions before binding and clears the last disabled listener', async () => {
++        mockIsAppMode.value = true
++        const row = { port: 8081, localPort: 8100, host: '', enabled: true }
++        mockApiGet.mockImplementation(async () => ({ ports: [row] }))
++        const calls: string[] = []
++        const saved = [{ port: 8100, targetPort: 8080, host: '127.0.0.1', direction: 'forward' },
++            { port: 8100, targetPort: 8081, host: '', direction: 'reverse' }]
++        ;(window as any).ClawBenchNative = {
++            getForwardedPorts: async () => JSON.stringify(saved),
++            removeForwardedPort: async () => { await Promise.resolve(); calls.push('remove') },
++            removeReverseForwardedPort: async () => { calls.push('remove reverse') },
++            addForwardedPort: async () => { calls.push('bind'); return true },
++            stopBackgroundService: async () => { calls.push('stop') },
++        }
++        const { syncToNative } = (await import('@/composables/usePortForward')).usePortForward()
++        await syncToNative()
++        expect(calls).toEqual(['remove', 'remove reverse', 'bind'])
++        saved.splice(1)
++        row.enabled = false
++        calls.length = 0
++        await syncToNative()
++        expect(calls).toEqual(['remove', 'stop'])
++    })
++
+     describe('syncToNative', () => {
+         it('stops native service when no enabled ports are registered', async () => {
+             mockIsAppMode.value = true
 diff --git a/web/src/composables/__tests__/useQuoteQuestion.test.ts b/web/src/composables/__tests__/useQuoteQuestion.test.ts
 index 2bc061496f254b50addd4a30f39bbea20230d23a..1fbdde76e3e5ed0f8355bf6a1ed68e0fdca964a2 100644
 --- a/web/src/composables/__tests__/useQuoteQuestion.test.ts
@@ -6845,6 +7409,114 @@ index 6802164eb57fc14623fedd80703dd927cfe7ceab..36e3b89f989e0f5fa9eb0588adef5d6a
              fetchSpy.mockRestore()
          })
      })
+diff --git a/web/src/composables/__tests__/useToolDetailDrawer.test.ts b/web/src/composables/__tests__/useToolDetailDrawer.test.ts
+index cc006f29310412648401749ab03fb46a51cc7b96..3079f5c2a32dc12812a30625312b84685d23f037 100644
+--- a/web/src/composables/__tests__/useToolDetailDrawer.test.ts
++++ b/web/src/composables/__tests__/useToolDetailDrawer.test.ts
+@@ -1,4 +1,4 @@
+-import { describe, it, expect, vi, beforeEach } from 'vitest'
++import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+ import { nextTick, reactive } from 'vue'
+ 
+ // Mock i18n modules before importing the composable
+@@ -134,6 +134,7 @@ describe('useToolDetailDrawer', () => {
+       await drawer.fetchToolCallDetail('tool1', 1, { name: 'Bash' })
+ 
+       expect(drawer.toolDetailData.value.done).toBe(true)
++      drawer.closeOverlay()
+ 
+       fetchSpy.mockRestore()
+     })
+@@ -166,10 +167,89 @@ describe('useToolDetailDrawer', () => {
+ 
+       expect(d.toolDetailData.value.done).toBe(true)
+ 
++      d.closeOverlay()
+       fetchSpy.mockRestore()
+     })
+   })
+ 
++  describe('final output from the batched tool-call table', () => {
++    function mockToolFetch() {
++      const detail = vi.fn<typeof fetch>()
++      vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) =>
++        String(url).startsWith('/api/ai/chat/tool-call?') ? detail(url, init) : Promise.resolve(new Response(null, { status: 204 })))
++      return detail
++    }
++
++    beforeEach(() => { vi.useFakeTimers() })
++    afterEach(() => {
++      vi.useRealTimers()
++      vi.restoreAllMocks()
++    })
++
++    it.each(['Bash', 'Read', 'Grep'])('refreshes a stale 200 after %s completed', async (name) => {
++      const fetchSpy = mockToolFetch()
++        .mockResolvedValueOnce(Response.json({ input: { path: 'a.ts' }, output: 'first', done: false, status: 'running' }))
++        .mockResolvedValueOnce(Response.json({ input: { path: 'a.ts' }, output: 'first\nlast', done: true, status: 'success' }))
++      drawer.handleShowToolDetail({ name, tool_id: 'call-a', msgId: 1, done: true, status: 'success' })
++      await vi.advanceTimersByTimeAsync(0)
++      expect(drawer.toolDetailData.value.status).toBe('success')
++      await vi.advanceTimersByTimeAsync(800)
++      expect(fetchSpy).toHaveBeenCalledTimes(2)
++      expect(drawer.toolDetailData.value.outputHtml).toContain('last')
++    })
++
++    it('obtains the result even when completion arrived during the first fetch', async () => {
++      const live = reactive({ id: 'call-a', name: 'Read', done: false })
++      const d = useToolDetailDrawer({ chatRender: createMockChatRender(), tabId: 'chat', findLiveBlock: () => live })
++      let release!: (r: Response) => void
++      const fetchSpy = mockToolFetch()
++        .mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve }))
++        .mockResolvedValueOnce(Response.json({ input: { path: 'a.ts' }, output: 'contents', done: true }))
++      d.handleShowToolDetail({ ...live, tool_id: live.id, msgId: 1, blockIdx: 0 })
++      live.done = true
++      await d.fetchToolCallDetail(live.id, 1, live)
++      release(Response.json({ input: { path: 'a.ts' }, output: '', done: false }))
++      await vi.advanceTimersByTimeAsync(800)
++      expect(fetchSpy).toHaveBeenCalledTimes(2)
++      expect(d.toolDetailData.value.outputHtml).toContain('contents')
++    })
++
++    it('does not retry finished commands with genuinely empty output', async () => {
++      const fetchSpy = mockToolFetch().mockResolvedValueOnce(Response.json({ input: {}, output: '', done: true }))
++      drawer.handleShowToolDetail({ name: 'Bash', tool_id: 'call-a', msgId: 1, done: true })
++      await vi.advanceTimersByTimeAsync(4000)
++      expect(fetchSpy).toHaveBeenCalledTimes(1)
++    })
++
++    it.each([404, 200])('stops retrying a perpetually stale %i row', async (status) => {
++      const fetchSpy = mockToolFetch().mockImplementation(async () =>
++        status === 404 ? new Response(null, { status }) : Response.json({ input: {}, output: 'partial', done: false }))
++      drawer.handleShowToolDetail({ name: 'Read', tool_id: 'call-a', msgId: 1, done: true })
++      await vi.advanceTimersByTimeAsync(4000)
++      expect(fetchSpy).toHaveBeenCalledTimes(4)
++      expect(drawer.toolDetailData.value.inputHtml).not.toContain('tool-call-loading')
++      if (status === 200) expect(drawer.toolDetailData.value.outputHtml).toContain('partial')
++      else expect(drawer.toolDetailData.value.inputHtml).toContain('tool-call-retry-btn')
++    })
++
++    it('drops old retries and late responses when the user switches tools', async () => {
++      let release!: (r: Response) => void
++      const fetchSpy = mockToolFetch()
++        .mockResolvedValueOnce(new Response('', { status: 404 }))
++        .mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve }))
++        .mockResolvedValueOnce(Response.json({ input: {}, output: 'current', done: true }))
++      drawer.handleShowToolDetail({ name: 'Bash', tool_id: 'call-a', msgId: 1, done: true })
++      await vi.advanceTimersByTimeAsync(0)
++      drawer.handleShowToolDetail({ name: 'Read', tool_id: 'call-b', msgId: 1, done: true })
++      drawer.handleShowToolDetail({ name: 'Grep', tool_id: 'call-c', msgId: 1, done: true })
++      await vi.advanceTimersByTimeAsync(0)
++      release({ ok: true, json: async () => ({ input: {}, output: 'old', done: true }) } as Response)
++      await vi.advanceTimersByTimeAsync(1000)
++      expect(fetchSpy).toHaveBeenCalledTimes(3)
++      expect(drawer.toolDetailData.value.outputHtml).toContain('current')
++    })
++  })
++
+   describe('closeOverlay resets guards', () => {
+     it('resets fetch-in-flight and retry-requested flags', () => {
+       drawer.closeOverlay()
 diff --git a/web/src/composables/useAgents.ts b/web/src/composables/useAgents.ts
 index eb98392b6bf6d73b747ccc92d45edbfff155dd2b..d2209ce63da49f1a6fafaba5e05bf4a6854cde4b 100644
 --- a/web/src/composables/useAgents.ts
@@ -6885,6 +7557,217 @@ index 7fa8a7b044e5bcf20f2ae78ed13fd43421de83af..3133d526f2fffe8b3ef89d4cc74fd75c
                  // Dispatch chat_recommendation for the chat input bar to auto-fill / show a suggestion chip
                  if (msg.event === 'chat_recommendation') {
                      window.dispatchEvent(new CustomEvent('clawbench-recommendation', { detail: msg.data }))
+diff --git a/web/src/composables/usePortForward.ts b/web/src/composables/usePortForward.ts
+index dd412fd2c2c27e6e7e01bddcd1d7dd2d49b222b8..924c8001f5a95d948ce938c006638eeea494e308 100644
+--- a/web/src/composables/usePortForward.ts
++++ b/web/src/composables/usePortForward.ts
+@@ -229,6 +229,15 @@ function hasActivePorts(): boolean {
+ // sync with the value usePortForward() exposes.
+ const { isAppMode } = useAppMode()
+ 
++// Cold start, resume and a link tap may arrive together. Finish one registry
++// read / native bind / server re-key before the next one reads those ports.
++let portSync: Promise<void> = Promise.resolve()
++function serializePortSync<T>(operation: () => Promise<T>): Promise<T> {
++  const result = portSync.then(operation)
++  portSync = result.then(() => {}, () => {})
++  return result
++}
++
+ // Single-flight state for the reachability probe. Module-scoped on purpose: it
+ // protects the module-level `localReachable`, while usePortForward() is called
+ // from several places (the panel, App.vue's syncToNative, the localhost
+@@ -366,11 +375,16 @@ export function usePortForward() {
+     }
+   }
+ 
++  async function fetchRegisteredPorts(): Promise<ForwardedPort[]> {
++    const data = await apiGet<{ ports: ForwardedPort[] }>('/api/proxy/ports')
++    if (!Array.isArray(data?.ports)) throw new Error('Invalid port registry response')
++    return data.ports
++  }
++
+   async function loadPorts(silent = false) {
+     if (!silent) loading.value = true
+     try {
+-      const data = await apiGet<{ ports: ForwardedPort[] }>('/api/proxy/ports')
+-      ports.value = data.ports || []
++      ports.value = await fetchRegisteredPorts()
+       // Clear connectingPorts when backend reports a port as active.
+       // In web mode this is the ONLY path (no native callback).
+       // In app mode this is a safety net: the native clawbench-port-forward-result
+@@ -582,11 +596,11 @@ export function usePortForward() {
+   }
+ 
+   /** Tear down a native forward of either direction. */
+-  function removeNativeForward(localPort: number, direction?: PortDirection): void {
++  function removeNativeForward(localPort: number, direction?: PortDirection): Promise<void> {
+     const native = getNative()
+     const method = direction === 'reverse' ? native?.removeReverseForwardedPort : native?.removeForwardedPort
+-    if (!method) return
+-    Promise.resolve(method.call(native, localPort)).catch(() => {})
++    if (!method) return Promise.resolve()
++    return Promise.resolve(method.call(native, localPort)).catch(() => {})
+   }
+ 
+   /** Cancel a pending-bind watchdog (the verdict arrived, one way or another). */
+@@ -672,6 +686,11 @@ export function usePortForward() {
+   }
+ 
+   async function registerPort(port: number, name?: string, protocol?: string, host?: string, direction?: PortDirection): Promise<number> {
++    const { localPort, bound } = await registerAndBind(port, name, protocol, host, direction)
++    return bound ?? localPort
++  }
++
++  async function registerAndBind(port: number, name?: string, protocol?: string, host?: string, direction?: PortDirection) {
+     const result = await apiPost<{ localPort: number }>('/api/proxy/ports', { port, host: host || '', name: name || '', protocol: protocol || 'http', direction: direction || 'forward' })
+     // PRIVILEGED PORT POLICY: localPort may differ from port when the target port is
+     // privileged (< 1024) — the backend remaps it to >= 1024 for Android/non-root.
+@@ -693,11 +712,7 @@ export function usePortForward() {
+     // free one and re-keys the server, and the caller (a localhost-URL click)
+     // must open THAT port. Android reports through the CustomEvent instead, so
+     // it returns the requested port here and self-corrects on the next load.
+-    let actualPort = localPort
+-    if (isAppMode.value) {
+-      const bound = await addNativeForward(localPort, port, host || '', direction)
+-      if (bound !== null) actualPort = bound
+-    }
++    const bound = isAppMode.value ? await addNativeForward(localPort, port, host || '', direction) : localPort
+     // Recompute the tunnel verdict, not just the list. `tunnelStatus` is only
+     // written by checkTunnelHealth(), and syncToNative() returns early when the
+     // server had no enabled ports at startup — so without this the panel stayed
+@@ -706,15 +721,16 @@ export function usePortForward() {
+     // kept claiming it had not checked. Fire-and-forget: the caller awaits the
+     // registration, not a health round-trip.
+     checkTunnelHealth(true).catch(() => {})
+-    return actualPort
++    return { localPort, bound }
+   }
+ 
+   async function updatePort(localPort: number, port: number, host: string, name: string, protocol: string, direction?: PortDirection) {
++    const previous = ports.value.find(p => p.localPort === localPort)
+     await apiPut('/api/proxy/ports', { localPort, port, host, name, protocol, direction: direction || 'forward' })
+     // Re-sync native layer after update: remove old, add new with correct localPort.
+     // Fire-and-forget: the caller awaits the server write, not the local bind.
+     if (isAppMode.value) {
+-      removeNativeForward(localPort, direction)
++      await removeNativeForward(localPort, previous?.direction ?? direction)
+       void addNativeForward(localPort, port, host || '', direction)
+     }
+     await Promise.all([loadPorts(true), loadSSHInfo()])
+@@ -791,9 +807,13 @@ export function usePortForward() {
+   /** Enable or disable a forwarded port on the backend, then refresh the list.
+    *  In app mode, also sync the native SSH tunnel so disabling actually stops
+    *  forwarding (otherwise the native layer keeps counting it in the notification). */
+-  async function setPortEnabled(localPort: number, enabled: boolean) {
++  async function setServerPortEnabled(localPort: number, enabled: boolean) {
+     await apiPut('/api/proxy/ports/enabled', { localPort, enabled })
+     await loadPorts(true)
++  }
++
++  async function setPortEnabled(localPort: number, enabled: boolean) {
++    await setServerPortEnabled(localPort, enabled)
+     if (isAppMode.value) {
+       const p = ports.value.find(x => x.localPort === localPort)
+       if (enabled && p) {
+@@ -825,37 +845,41 @@ export function usePortForward() {
+     await detectPorts()
+   }
+ 
+-  async function syncToNative() {
++  async function pruneNativeForwards(native: ClawBenchNative, enabled: ForwardedPort[], onlyPort?: number) {
++    if (!native.getForwardedPorts) return
++    let current: Array<{ port: number; host?: string; direction?: PortDirection; targetPort?: number }>
++    try {
++      current = JSON.parse(await native.getForwardedPorts())
++    } catch {
++      return // Older bridges can still accept individual binds.
++    }
++    if (!Array.isArray(current)) return
++    for (const item of current) {
++      if (!item?.port || (onlyPort !== undefined && item.port !== onlyPort)) continue
++      const wanted = enabled.find(p => p.localPort === item.port && (p.direction || 'forward') === (item.direction || 'forward'))
++      if (!wanted || (item.host !== undefined && (wanted.host || '127.0.0.1') !== (item.host || '127.0.0.1')) ||
++          (item.targetPort !== undefined && wanted.port !== item.targetPort)) {
++        await removeNativeForward(item.port, item.direction)
++      }
++    }
++  }
++
++  function syncToNative() {
++    return serializePortSync(syncEnabledPorts)
++  }
++
++  async function syncEnabledPorts() {
+     if (!isAppMode.value) return
+-    if (getNative()?.getCapabilities?.().tunnel === false) return
+-    await loadPorts()
+     const native = getNative()
+-    if (!native) return
+-
++    if (!native || native.getCapabilities?.().tunnel === false) return
++    await loadPorts()
+     const enabledPorts = ports.value.filter(p => p.enabled)
++    await pruneNativeForwards(native, enabledPorts)
+     if (enabledPorts.length === 0) {
+-      // No enabled ports on server — stop the native service (avoids idle foreground
+-      // service draining battery on Android; no-op on desktop).
+-      native.stopBackgroundService?.()
++      await native.stopBackgroundService?.()
+       return
+     }
+ 
+-    const enabledLocalPorts = new Set(enabledPorts.map(p => p.localPort))
+-
+-    if (typeof native.getForwardedPorts === 'function') {
+-      try {
+-        const current: Array<{ port?: number; host?: string; direction?: string }> = JSON.parse((await native.getForwardedPorts()) || '[]')
+-        for (const item of current) {
+-          const lp = item && item.port
+-          if (lp && !enabledLocalPorts.has(lp)) {
+-            removeNativeForward(lp, item.direction as PortDirection | undefined)
+-          }
+-        }
+-      } catch {
+-        // Ignore parse errors — reconciliation is best-effort.
+-      }
+-    }
+-
+     for (const p of enabledPorts) {
+       // Host predates reverse forwarding — nothing to bind natively, and that is
+       // not a failure (the manual ssh -R command is shown instead). A missing
+@@ -1546,14 +1570,24 @@ export function usePortForward() {
+   async function ensurePortRegistered(port: number, protocol: string, host?: string): Promise<number> {
+     // Only forward mappings can satisfy a localhost URL click: a reverse entry
+     // with a matching client-side port exposes it on the SERVER, not here.
+-    const existing = ports.value.find(p => p.port === port && p.host === (host || '') && !isReversePort(p))
+-    if (existing) {
+-      if (!existing.enabled) {
+-        await setPortEnabled(existing.localPort, true)
++    return serializePortSync(async () => {
++      // A tap can precede the first panel refresh, or follow an edit on a
++      // different device. Registration alone does not enable an existing row.
++      const registered = await fetchRegisteredPorts()
++      const existing = registered.find(p => p.port === port && (p.host || '') === (host || '') && !isReversePort(p))
++      let bound: number | null
++      if (existing) {
++        if (!existing.enabled) await setServerPortEnabled(existing.localPort, true)
++        const native = getNative()
++        if (!isAppMode.value) return existing.localPort
++        if (native) await pruneNativeForwards(native, [existing], existing.localPort)
++        bound = await addNativeForward(existing.localPort, port, host || '', 'forward')
++      } else {
++        bound = (await registerAndBind(port, '', protocol, host, 'forward')).bound
+       }
+-      return existing.localPort
+-    }
+-    return registerPort(port, '', protocol, host, 'forward')
++      if (bound === null) throw new Error('Local port binding failed')
++      return bound
++    })
+   }
+ 
+   return {
 diff --git a/web/src/composables/useQuoteQuestion.ts b/web/src/composables/useQuoteQuestion.ts
 index 2c4c32d055baf2f798de839c692ab33b0c0d6e89..3770058496d3a1c0d722c98364648c1601eb8199 100644
 --- a/web/src/composables/useQuoteQuestion.ts
@@ -6956,6 +7839,114 @@ index 8e79baf2139c7e2dc2bba169fae9a79b6863c724..7fd70cf8c530dcd6fe7e9f7558432234
    'chat.recommend_context_messages': 10,
    'chat.fork_context_budget': 100000,
    'chat.auto_continue_enabled': false,
+diff --git a/web/src/composables/useToolDetailDrawer.ts b/web/src/composables/useToolDetailDrawer.ts
+index aeec19a8cb34bd3160893dc058ae0a9735b667ef..38545e2d8450754f06fec3379e2f75e945859405 100644
+--- a/web/src/composables/useToolDetailDrawer.ts
++++ b/web/src/composables/useToolDetailDrawer.ts
+@@ -93,6 +93,7 @@ export function useToolDetailDrawer(options: ToolDetailDrawerOptions) {
+   let _fetchInFlight = false
+   // If user clicks retry while a fetch is in flight, flag to re-fetch after current one completes
+   let _retryRequested = false
++  let retryTimer: ReturnType<typeof setTimeout> | undefined
+ 
+   /**
+    * `done` only ever moves FORWARD (running → finished); a tool never starts
+@@ -148,6 +149,7 @@ export function useToolDetailDrawer(options: ToolDetailDrawerOptions) {
+     const { formatToolInput, toolCallSummary } = chatRender
+ 
+     // Reset fetch-in-flight guard for new tool detail
++    clearTimeout(retryTimer)
+     _fetchInFlight = false
+     _retryRequested = false
+ 
+@@ -209,7 +211,21 @@ export function useToolDetailDrawer(options: ToolDetailDrawerOptions) {
+ 
+   async function fetchToolCallDetail(toolId: string | number, msgId: string | number, block: ToolBlock, _retryCount = 0) {
+     if (_fetchInFlight) return
++    clearTimeout(retryTimer)
+     _fetchInFlight = true
++    // Every opening gets its own detail object. An old fetch or retry must not
++    // paint its output into the next drawer or release that drawer's fetch guard.
++    const detail = toolDetailData.value
++    function retryAfterFlush(result: number | 'stale') {
++      if (!shouldRetryToolFetch(result, _retryCount, drawer.isOpen.value)) return false
++      retryTimer = setTimeout(() => {
++        if (!drawer.isOpen.value || toolDetailData.value !== detail) return
++        const liveBlock = activeToolOverlay.value && findLiveBlock?.(activeToolOverlay.value)
++        const effectiveMsgId = resolveEffectiveMsgId(liveBlock as ContentBlock | undefined, activeToolOverlay.value?.msgId, msgId)
++        fetchToolCallDetail(toolId, effectiveMsgId, liveBlock || block, _retryCount + 1)
++      }, 800)
++      return true
++    }
+     if (!toolDetailData.value.inputHtml) {
+       toolDetailData.value.inputHtml = '<div class="tool-call-loading"><span class="li-spinner"></span></div>'
+     }
+@@ -239,27 +255,19 @@ export function useToolDetailDrawer(options: ToolDetailDrawerOptions) {
+       const sid = sessionId?.()
+       if (sid) url += `&session_id=${encodeURIComponent(sid)}`
+       const resp = await fetch(url)
++      if (toolDetailData.value !== detail) return
+       if (!resp.ok) {
+-        // Retry on 404 (tool call may not yet be persisted during streaming)
+-        if (shouldRetryToolFetch(resp.status, _retryCount, drawer.isOpen.value)) {
+-          _fetchInFlight = false
+-          setTimeout(() => {
+-            if (!drawer.isOpen.value) return
+-            let liveBlock: ToolBlock | null = null
+-            if (findLiveBlock && activeToolOverlay.value) {
+-              liveBlock = findLiveBlock(activeToolOverlay.value)
+-            }
+-            const effectiveMsgId = resolveEffectiveMsgId(liveBlock as ContentBlock | undefined, activeToolOverlay.value?.msgId, msgId)
+-            fetchToolCallDetail(toolId, effectiveMsgId, liveBlock || block, _retryCount + 1)
+-          }, 800)
+-          return
+-        }
+-        if (resp.status !== 404) {
+-          toolDetailData.value.inputHtml = toolCallEmptyState(t('chat.contentBlocks.detailsUnavailable'))
++        if (!retryAfterFlush(resp.status) && (resp.status !== 404 || detail.inputHtml.includes('tool-call-loading'))) {
++          detail.inputHtml = toolCallEmptyState(t('chat.contentBlocks.detailsUnavailable'))
+         }
+         return
+       }
+       const data = await resp.json()
++      if (toolDetailData.value !== detail) return
++      // tool_result omits output and can precede the 500 ms database flush,
++      // even while this request is in flight. A 200 may only contain a prefix.
++      const stale = detail.done && data.done === false
++      if (stale) retryAfterFlush('stale')
+       const { formatToolInput } = chatRender
+       // Parsed once: the output renderer needs the same input (ViewImage loads
+       // its preview from `image_path`).
+@@ -283,17 +291,18 @@ export function useToolDetailDrawer(options: ToolDetailDrawerOptions) {
+       // `done` may only be raised (see markDone) — this response can be older
+       // than the live block it is being merged into.
+       if (data.done !== undefined) markDone(data.done)
+-      applyStatus(data.status)
++      if (!stale) applyStatus(data.status)
+       if (data.duration_ms !== undefined && data.duration_ms !== null && data.duration_ms > 0) {
+         toolDetailData.value.duration = data.duration_ms
+       }
+     } catch (e) {
++      if (toolDetailData.value !== detail) return
+       appLog.w(TAG, 'Failed to fetch tool call detail:', e)
+       toolDetailData.value.inputHtml = toolCallEmptyState(t('chat.contentBlocks.detailsLoadFailed'))
+     } finally {
+-      _fetchInFlight = false
++      if (toolDetailData.value === detail) _fetchInFlight = false
+       // If user clicked retry while a fetch was in flight, re-fetch immediately
+-      if (_retryRequested) {
++      if (toolDetailData.value === detail && _retryRequested) {
+         _retryRequested = false
+         if (drawer.isOpen.value && toolDetailData.value._fetchIds) {
+           const { toolId, msgId } = toolDetailData.value._fetchIds
+@@ -318,6 +327,7 @@ export function useToolDetailDrawer(options: ToolDetailDrawerOptions) {
+ 
+   function closeOverlay() {
+     drawer.close()
++    clearTimeout(retryTimer)
+     _fetchInFlight = false
+     _retryRequested = false
+   }
 diff --git a/web/src/i18n/locales/en.ts b/web/src/i18n/locales/en.ts
 index b374a0f34c3f74de3a8966f2ce7f48694b761d85..885960981cde258030e3c104ca2284da39ae6966 100644
 --- a/web/src/i18n/locales/en.ts
@@ -7052,6 +8043,133 @@ index 30b5bbb27c47246a6bc28a3e86ae9e4ca8e988a6..d8096abeff56e3c14f5aab3ab8d9a10a
        recommendSectionHeader: '推荐回复',
        chatRecommendEnabled: '推荐回复',
        chatRecommendEnabledDesc: '每条助手回复后，基于结论推荐下一步操作；输入框为空时自动填入',
+diff --git a/web/src/plugins/browser/__tests__/plugin.test.ts b/web/src/plugins/browser/__tests__/plugin.test.ts
+index 4a85217a7c8964671dcee069f0b776fdd7c065b6..b8bd42e34520d2e02a6a6516bdb1ab15035a39c6 100644
+--- a/web/src/plugins/browser/__tests__/plugin.test.ts
++++ b/web/src/plugins/browser/__tests__/plugin.test.ts
+@@ -23,6 +23,7 @@ async function browserPlugin() {
+ describe('browser dock plugin availability', () => {
+   afterEach(() => {
+     setNative(undefined)
++    delete (window as unknown as { ClawBenchHarmony?: NativeShape }).ClawBenchHarmony
+     _resetBrowserOpenForTest()
+     vi.clearAllMocks()
+   })
+@@ -39,6 +40,16 @@ describe('browser dock plugin availability', () => {
+     expect(plugin.available()).toBe(true)
+   })
+ 
++  it('uses the same HarmonyOS bridge and capability as the browser panel', async () => {
++    const host = window as unknown as { ClawBenchHarmony?: NativeShape }
++    host.ClawBenchHarmony = { isNativeApp: () => true }
++    const plugin = await browserPlugin()
++    expect(plugin.available()).toBe(false)
++    host.ClawBenchHarmony.browserShow = () => {}
++    expect(plugin.available()).toBe(true)
++    expect((await import('@/utils/androidBrowserBridge')).isAndroidBrowserHost()).toBe(true)
++  })
++
+   it('is NOT available in a plain browser (no native bridge)', async () => {
+     const plugin = await browserPlugin()
+     expect(plugin.available()).toBe(false)
+diff --git a/web/src/plugins/browser/i18n.ts b/web/src/plugins/browser/i18n.ts
+index 00edb5e81d4b434b0931267b0145474a79c6527c..6ca21c9e79b0be88abfb2de5fa8161e33ce4bcb0 100644
+--- a/web/src/plugins/browser/i18n.ts
++++ b/web/src/plugins/browser/i18n.ts
+@@ -5,10 +5,10 @@
+ export default {
+   zh: {
+     desc: '在客户端里开一个浏览器页签，AI 可以帮你打开网页、点击和填写。',
+-    unavailable: '浏览器页签只在桌面客户端和安卓客户端里能用（网页需要一个内嵌的浏览器组件）。',
++    unavailable: '浏览器页签需要支持内嵌网页的桌面、Android 或 HarmonyOS 客户端。',
+   },
+   en: {
+     desc: 'A browser tab inside the client: AI can open pages, click and fill forms for you.',
+-    unavailable: 'The browser tab only works in the desktop and Android clients (it needs an embedded browser view).',
++    unavailable: 'The browser tab requires a desktop, Android or HarmonyOS client with an embedded browser view.',
+   },
+ } as const
+diff --git a/web/src/plugins/browser/plugin.ts b/web/src/plugins/browser/plugin.ts
+index a2a9c0b8a92b1d38eee9bdc3d7ca9de1f386feb4..cc9c4622ceb86ddc4b84b8a8308ce56516f7bc22 100644
+--- a/web/src/plugins/browser/plugin.ts
++++ b/web/src/plugins/browser/plugin.ts
+@@ -2,19 +2,15 @@ import { Globe } from 'lucide-vue-next'
+ import type { DockPlugin } from '@/composables/dockPluginTypes'
+ import { parkBrowserUrl } from '@/composables/useBrowserOpen'
+ import { appLog } from '@/utils/appLog'
++import { getNative } from '@/utils/clawbenchNative'
+ 
+ const TAG = 'BrowserPlugin'
+ 
+ /**
+  * 浏览器：左栏的一个页签，里面是一块网页。
+  *
+- * 两个客户端各有各的「网页」：桌面端是 Electron 的 `<webview>` 元素（要主窗口
+- * 打开 `webviewTag` 开关），安卓端是原生盖在页签上的一块 WebView（安卓的
+- * WebView 里放不了另一个 WebView）。页签界面两边是同一份代码，见
+- * BrowserPanel.vue。
+- *
+- * 所以 `available()` 判「桌面壳或安卓壳」——纯浏览器里页签消失，功能编排里
+- * 那一行显示 `unavailableReasonKey` 的原因（按规矩：不整块隐藏，说清为什么）。
++ * 桌面端使用 Electron 的 `<webview>`，Android 和 HarmonyOS 使用原生网页视图。
++ * 旧版移动客户端没有 browserShow，功能编排里显示 unavailableReasonKey 的原因。
+  *
+  * `feature: 'browser.enabled'` 把它接到服务端总开关：关掉之后 `/api/browser/*`
+  * 一律 409，内置 MCP 的 `browser_*` 工具也调不动。
+@@ -30,9 +26,13 @@ export default {
+   capability: 'browser',
+   icon: Globe,
+   available: () => {
+-    // 动态 import 会让每个插件模块都拖进 clawbenchNative；这里只读两个同步
+-    // 谓词，它们本身是纯函数。
+-    return isDesktopHost() || isAndroidHost()
++    try {
++      const native = getNative()
++      return native?.isDesktopApp?.() === true ||
++        (native?.isNativeApp?.() === true && 'browserShow' in native && typeof native.browserShow === 'function')
++    } catch {
++      return false
++    }
+   },
+   unavailableReasonKey: 'settings.dockPlugins.unavailable.browser',
+   panel: {
+@@ -63,36 +63,3 @@ export default {
+     },
+   ],
+ } satisfies DockPlugin
+-
+-/**
+- * 这台机器上浏览器页签能不能用：Electron 桌面壳（有 `<webview>`）或安卓壳
+- * （有原生网页视图的桥）。
+- *
+- * 与 `isDesktopApp()` 同一口径（`web/src/utils/clawbenchNative.ts`），但不 import
+- * 它——那个模块会拖进整个原生桥，而这里只需要同步判断。判断本身仍是那一个
+- * 来源：桌面看 `getNative()?.isDesktopApp?.()`，安卓看桥里有没有 `browserShow`
+- * （老版本安卓壳没有这个方法，页签就不该出现）。
+- */
+-function isDesktopHost(): boolean {
+-  try {
+-    const w = window as unknown as { ClawBenchNative?: { isDesktopApp?: () => boolean } }
+-    return w.ClawBenchNative?.isDesktopApp?.() === true
+-  } catch {
+-    return false
+-  }
+-}
+-
+-function isAndroidHost(): boolean {
+-  try {
+-    const w = window as unknown as {
+-      ClawBenchNative?: { isNativeApp?: () => boolean; isDesktopApp?: () => boolean; browserShow?: unknown }
+-    }
+-    const native = w.ClawBenchNative
+-    if (!native) return false
+-    if (native.isNativeApp?.() !== true) return false
+-    if (native.isDesktopApp?.() === true) return false
+-    return typeof native.browserShow === 'function'
+-  } catch {
+-    return false
+-  }
+-}
 diff --git a/web/src/stores/__tests__/app.test.ts b/web/src/stores/__tests__/app.test.ts
 index decafac3e2660ab3d9083037d67aeb74f962ada9..f4313db0fae94cb67db870dbacdc5c1cb1900f9d 100644
 --- a/web/src/stores/__tests__/app.test.ts
@@ -7121,6 +8239,34 @@ index bd9d905e86912c1c6d3f20ae4406aa9b84502034..1475ac7ae24de74a1e65ee3a91641e37
              applyServerLimits(wd)
          }
          if (!data.path) return
+diff --git a/web/src/utils/__tests__/androidBrowserBridge.test.ts b/web/src/utils/__tests__/androidBrowserBridge.test.ts
+index 1b6289be49cca2131693ca1232625614f43481e3..dc198866fcfd2c66799c0818331d5fc452d5cb47 100644
+--- a/web/src/utils/__tests__/androidBrowserBridge.test.ts
++++ b/web/src/utils/__tests__/androidBrowserBridge.test.ts
+@@ -74,6 +74,23 @@ describe('isAndroidBrowserHost', () => {
+ })
+ 
+ describe('createAndroidBrowserView', () => {
++  it('passes the search direction to ArkWeb without changing Android method arity', () => {
++    const browserFind = vi.fn()
++    installBridge({ browserFind })
++    const android = createAndroidBrowserView('tab-1')
++    android.findInPage('query', true)
++    expect(browserFind).toHaveBeenCalledWith('tab-1', 'query')
++    android.close()
++
++    installBridge({ browserFind, getHostPlatform: () => 'harmonyos' })
++    const harmony = createAndroidBrowserView('tab-2')
++    harmony.findInPage('query', true)
++    harmony.findInPage('query')
++    expect(browserFind).toHaveBeenNthCalledWith(2, 'tab-2', 'query', true)
++    expect(browserFind).toHaveBeenNthCalledWith(3, 'tab-2', 'query', false)
++    harmony.close()
++  })
++
+   it('forwards the synchronous calls to the native bridge', () => {
+     installBridge()
+     const view = createAndroidBrowserView('tab-1')
 diff --git a/web/src/utils/__tests__/chatTranslation.test.ts b/web/src/utils/__tests__/chatTranslation.test.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..8a1956e1fa5888a825df5b29228a97fe14d5fac3
@@ -7262,6 +8408,48 @@ index 0000000000000000000000000000000000000000..8a1956e1fa5888a825df5b29228a97fe
 +    expect(editedReload.translation).toBeUndefined()
 +  })
 +})
+diff --git a/web/src/utils/androidBrowserBridge.ts b/web/src/utils/androidBrowserBridge.ts
+index 56821c358c2e30da4e7882fffd089133652c413e..b1c6100e244f675d4091b330a06fbd47240b1c36 100644
+--- a/web/src/utils/androidBrowserBridge.ts
++++ b/web/src/utils/androidBrowserBridge.ts
+@@ -19,13 +19,14 @@ import { getNative, isDesktopApp as detectDesktopApp } from '@/utils/clawbenchNa
+ 
+ /** 原生桥里与浏览器有关的那几个方法（安卓的 `AndroidNative`）。 */
+ interface AndroidBrowserBridge {
++  getHostPlatform?(): string
+   browserShow?(tabId: string, rectJson: string): void
+   browserHide?(): void
+   browserCloseTab?(tabId: string): void
+   browserLoad?(tabId: string, url: string): void
+   browserReload?(tabId: string): void
+   browserStop?(tabId: string): void
+-  browserFind?(tabId: string, query: string): void
++  browserFind?(tabId: string, query: string, backwards?: boolean): void
+   browserGoBack?(tabId: string): void
+   browserGoForward?(tabId: string): void
+   browserState?(tabId: string): string
+@@ -150,7 +151,7 @@ export interface AndroidBrowserTabView {
+   /** 关掉（释放原生 WebView）。 */
+   close(): void
+   /** 页内查找（结果从 state 的 findCount 回来）。 */
+-  findInPage(query: string): void
++  findInPage(query: string, backwards?: boolean): void
+   /** 读一次当前状态（原生可能还没来得及推事件）。 */
+   readState(): AndroidBrowserState | null
+ }
+@@ -249,8 +250,10 @@ export function createAndroidBrowserView(tabId: string): AndroidBrowserTabView {
+     show(rect) {
+       bridge?.browserShow?.(tabId, JSON.stringify(rect))
+     },
+-    findInPage(query) {
+-      bridge?.browserFind?.(tabId, query)
++    findInPage(query, backwards = false) {
++      // Android's JavascriptInterface requires exactly two arguments.
++      if (bridge?.getHostPlatform?.() === 'harmonyos') bridge.browserFind?.(tabId, query, backwards)
++      else bridge?.browserFind?.(tabId, query)
+     },
+     close() {
+       window.removeEventListener('browser_state', onEvent)
 diff --git a/web/src/utils/chatBlocks.ts b/web/src/utils/chatBlocks.ts
 index bddf5e5d718a7f0bcdc6eeafa5fee140866452b4..a1c45e290737403db0a8c3bcb08bcfc9aafb738a 100644
 --- a/web/src/utils/chatBlocks.ts
@@ -7336,7 +8524,7 @@ index 89646daf1298e710f3763fdaa80b5a3761a3bbbd..b3e15a0582be380a0cf2c2946bbb1cf5
        // User messages should never have streaming flag — strip if present
        if (msg.streaming) delete msg.streaming
 diff --git a/web/src/utils/chatStreamUtils.ts b/web/src/utils/chatStreamUtils.ts
-index a56cca672f3cee4239f85fea0e5dabb2c39a6228..bef682333ae97af81d1f94401f833422f14894d5 100644
+index a56cca672f3cee4239f85fea0e5dabb2c39a6228..150933f9c8cac45b446a9f1938fb793204d7c4a3 100644
 --- a/web/src/utils/chatStreamUtils.ts
 +++ b/web/src/utils/chatStreamUtils.ts
 @@ -10,6 +10,7 @@
@@ -7366,7 +8554,31 @@ index a56cca672f3cee4239f85fea0e5dabb2c39a6228..bef682333ae97af81d1f94401f833422
    role: 'user' | 'assistant' | 'system'
    id: string | number
    content: string
-@@ -1665,7 +1671,8 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
+@@ -733,19 +739,18 @@ export function finalizeStreamingForDrain(
+ /**
+  * Determine whether a failed tool call detail fetch should be retried.
+  *
+- * During streaming, tool call data may not yet be persisted to the DB (404),
+- * or the msgId may point to a stale message. Instead of showing an error
+- * immediately, we retry up to maxRetries times with a short delay.
++ * During streaming the DB may still lack the row (404), or have a running
++ * snapshot after the live tool has finished. Both can catch up on the next flush.
+  *
+  * Pure function — no Vue reactivity dependencies.
+  */
+ export function shouldRetryToolFetch(
+-  httpStatus: number,
++  result: number | 'stale',
+   retryCount: number,
+   overlayOpen: boolean,
+   maxRetries: number = 3,
+ ): boolean {
+-  return httpStatus === 404 && retryCount < maxRetries && overlayOpen
++  return (result === 404 || result === 'stale') && retryCount < maxRetries && overlayOpen
+ }
+ 
+ /**
+@@ -1665,7 +1670,8 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
        // too so it renders as a normal reply (identical content, stable v-for
        // key). When the row is still streaming=1, keep streaming.
        if (db.streaming !== true) delete live.streaming
@@ -7376,7 +8588,7 @@ index a56cca672f3cee4239f85fea0e5dabb2c39a6228..bef682333ae97af81d1f94401f833422
        if (db.metadata && !live.metadata) live.metadata = db.metadata
        if (db.files) live.files = db.files
        // The cancelled badge is DB-only state on this path. The terminal
-@@ -1713,7 +1720,11 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
+@@ -1713,7 +1719,11 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
        // switch-away-and-back and only a full reload restores them.
        if (db.agentId && !live.agentId) live.agentId = db.agentId
        const liveIsEmpty = (live.blocks ?? []).length === 0 && messageText(live) === ''
@@ -7389,7 +8601,7 @@ index a56cca672f3cee4239f85fea0e5dabb2c39a6228..bef682333ae97af81d1f94401f833422
          // Backfill partial content: if the live placeholder is empty (e.g. freshly
          // created by a stream_start event after a re-subscribe) but the DB row has
          // already-flushed content, copy it in so previously-streamed text isn't lost.
-@@ -1721,6 +1732,7 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
+@@ -1721,6 +1731,7 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
          // stream is fresher than the DB's 500ms rate-limited flush.
          if (Array.isArray(db.blocks) && db.blocks.length > 0) {
            live.blocks = db.blocks
@@ -7397,7 +8609,7 @@ index a56cca672f3cee4239f85fea0e5dabb2c39a6228..bef682333ae97af81d1f94401f833422
          } else if (db.content) {
            live.content = db.content
          }
-@@ -1750,6 +1762,7 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
+@@ -1750,6 +1761,7 @@ export function rebuildFromDb(state: ChatMessage[], dbMessages: ChatMessage[], s
          // mergeStreamBlocks' containment checks are order-agnostic and handle
          // both directions correctly without needing that flag.
          live.blocks = mergeStreamBlocks(db.blocks, live.blocks)
@@ -7405,7 +8617,7 @@ index a56cca672f3cee4239f85fea0e5dabb2c39a6228..bef682333ae97af81d1f94401f833422
        }
        // The flag describes ONE rebuild: the next loadHistory must judge the
        // bubble by what it holds then, not by the turn it once finished.
-@@ -2018,6 +2031,9 @@ export function chatMessageReducer(state: ChatMessage[], action: ChatMessageActi
+@@ -2018,6 +2030,9 @@ export function chatMessageReducer(state: ChatMessage[], action: ChatMessageActi
        const before = state.find((m) => m.role === 'assistant' && m.streaming)
        if (before) {
          delete before.streaming

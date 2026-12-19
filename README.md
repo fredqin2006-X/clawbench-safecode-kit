@@ -59,6 +59,8 @@ ACP 每次启动从本机 Claude 策略读取 Safe Code 回环中继地址和凭
 
 本项目使用 ClawBench v0.156.0 的固定源码和[可审阅补丁](patches/clawbench-v0.156.0.patch)。Windows x64 源码构建需要 Git、Node.js 24 LTS 和 Go 1.25 或更新版本。
 
+`v0.156.0-safecode-kit.3` 的工作台支持鸿蒙原生浏览器标签和端口沙箱。Codex 工具详情会保留命令、读文件、搜索和目录列表的分段输出，以及编辑差异和 MCP 结果。每次调用沿用 50 KiB 的显示上限。旧会话中未保存的正文只有在重新同步时上游提供相应数据才能恢复。
+
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1
 ```
